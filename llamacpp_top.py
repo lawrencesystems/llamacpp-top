@@ -39,7 +39,7 @@ precisely to be tuned against, cannot be reproduced there and is labelled as abs
 Licence: MIT.
 """
 
-__version__ = "0.4.3"
+__version__ = "0.4.4"
 
 import argparse
 import glob
@@ -658,9 +658,11 @@ def local_llama_build():
             exe = shutil.which("llama-server")
             if exe:
                 try:
-                    out = subprocess.run([exe, "--version"], capture_output=True,
-                                         text=True, timeout=5).stdout
-                    # llama_print_build_info() prints "version: <build> (...)".
+                    res = subprocess.run([exe, "--version"], capture_output=True,
+                                         text=True, timeout=5)
+                    # llama_print_build_info() writes "version: <build> (...)" to STDERR,
+                    # not stdout, so read BOTH or the probe silently finds nothing.
+                    out = (res.stdout or "") + (res.stderr or "")
                     m = re.search(r"^version:\s*(.+)$", out, re.M)
                     if m:
                         ver = m.group(1).strip()

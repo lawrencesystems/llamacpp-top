@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.4
+
+### Fixed
+- **The `llama-server --version` fallback actually works now.** `llama_print_build_info()`
+  writes its `version: <build> (...)` line to **stderr**, not stdout, so the probe added in
+  0.4.1 read an empty string and reported no build at all. It now reads both streams. Found
+  by running the probe against a real llama-server (b13729) instead of a fixture: with the
+  binary on `PATH` and no `/opt/llama.cpp/VERSION`, the old code returned `''`.
+
 ## 0.4.3
 
 ### Added

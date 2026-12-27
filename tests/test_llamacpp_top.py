@@ -1225,7 +1225,10 @@ class TestBuildVersion(unittest.TestCase):
                 return "/usr/local/bin/llama-server"
 
         class _R:
-            stdout = "version: 1.2.0-dev (build 13713, abcdef)\n"
+            # llama_print_build_info() writes to STDERR -- verified against a real
+            # llama-server b13729, whose --version prints nothing at all on stdout.
+            stdout = ""
+            stderr = "version: 1.2.0-dev (build 13713, abcdef)\n"
 
         class _Sp:
             @staticmethod
