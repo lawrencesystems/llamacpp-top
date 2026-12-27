@@ -30,8 +30,7 @@ HTTP API plus the host's `sysfs`/`hwmon` and draws in your terminal.
   [Gufo](https://gufo.blog/) the speculative settings are read from its load log
   (`--unit gufo`), and where an engine publishes nothing the panel says so
 - **Hardware** — GPU load, GTT/VRAM, clocks, power, temperature, CPU temperature, RAM, and
-  a **memory split** (weights vs KV + buffers vs free). On a **multi-GPU** box every card
-  gets its own block, so a second GPU is not invisible
+  a **memory split** (weights vs KV + buffers vs free)
 - **Log** — the server's journal tail, severity-coloured, with **the age of every line**
   and anything older than two minutes dimmed, so a stale error cannot masquerade as a
   live one
@@ -185,7 +184,6 @@ When stdout is not a terminal the live view refuses to run — use `--once` (or
 | `/metrics?model=` | throughput counters, prompt-cache reuse, speculative-decode totals and per-position acceptance. `?model=` is router-mode only and is never sent to Gufo |
 | `/slots?model=` | per-slot context occupancy, live decode counters, and the **sampling parameters actually in force** |
 | `hwmon`/`sysfs` | GPU load, GTT/VRAM, clocks, power, temperature; CPU temperature; RAM; load average |
-| `nvidia-smi` | the same figures for NVIDIA, **every card** on a multi-GPU box, with `[N/A]` fields skipped rather than fatal |
 | `systemctl` | the server unit's uptime (optional; skipped if unavailable) |
 
 ## Notes and limitations
@@ -219,10 +217,6 @@ When stdout is not a terminal the live view refuses to run — use `--once` (or
   and temperature are the more trustworthy load signals.
 - **Hardware support is best-effort**: AMD via `amdgpu` sysfs, NVIDIA via `nvidia-smi`.
   Everything server-side is vendor-independent.
-- **NVIDIA multi-GPU is read card by card**, and each field is parsed on its own. Mining
-  and compute cards return `[N/A]` for values the driver does not expose — `power.draw`
-  and `clocks.sm` especially — so an unreadable field is omitted rather than blanking the
-  panel, and the other cards are still drawn.
 - Context accounting differs by architecture. On a hybrid model (linear-attention /
   SSM layers mixed with full attention) most layers have a *fixed-size* state that does
   not grow with context, so a large context costs far less memory than the layer count
@@ -247,7 +241,7 @@ No server and no network needed — the pure helpers carry the logic that fails 
 when it is wrong:
 
 ```sh
-python -m unittest discover -s tests -v      # 150 tests
+python -m unittest discover -s tests -v      # 143 tests
 ```
 
 CI runs them on Linux (3.11, 3.13) and macOS (3.12) — and on **3.8**, the declared
