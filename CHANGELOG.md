@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.3
+
+### Added
+- **NVIDIA multi-GPU telemetry.** A box with more than one card now gets a block per GPU in
+  the Hardware panel -- load, VRAM, power, temperature and SM clock for each -- instead of
+  only the first card's figures. `nvidia-smi` returns one CSV line per card and the tool
+  read `splitlines()[0]`, so every card after the first was invisible. A single card keeps
+  the previous single-GPU layout, and the memory-trend sparkline still tracks card 0.
+  (Reported in #1.)
+
+### Fixed
+- **One `[N/A]` field no longer blanks the whole GPU panel.** Mining and compute cards (the
+  CMP series especially) return `[N/A]` for values the driver does not expose -- `power.draw`
+  and `clocks.sm` above all. The parser did `int(float(f[i]))` across every field at once, so
+  a single unreadable field raised, the bare `except` swallowed it, and the panel went empty
+  rather than showing the fields it *could* read. Each field is now parsed on its own and an
+  unreadable one is omitted. (Reported in #1.)
+
+### Tests
+- 150 tests (was 143): the two-card CSV shape, per-field `[N/A]` tolerance, the per-GPU
+  rendering, and the single-card layout staying exactly as it was.
+
 ## 0.4.2
 
 ### Fixed
