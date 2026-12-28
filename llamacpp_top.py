@@ -840,6 +840,7 @@ class Hardware:
 class App:
     def __init__(self, args):
         self.args = args
+        self._scope = None          # systemd manager for --unit; see _unit_scope()
         self.watch_model = getattr(args, "model", None)   # --model: pin to one resident model
         self.pal = Palette(args.color)
         if args.key_file and not os.path.exists(os.path.expanduser(args.key_file)):
@@ -882,14 +883,39 @@ class App:
             return ("timed out talking to %s" % self.srv.base,
                     "a large model may still be loading - retry, or raise --timeout")
         return ("cannot reach the server at %s (%s)" % (self.srv.base, e),
-                "check: systemctl status %s" % self.args.unit)
+                "check: %s" % self._status_cmd())
+
+    def _unit_scope(self):
+        """[] for a system unit, ["--user"] when --unit is a systemd USER unit.
+
+        A rootless Podman Quadlet (or any `systemctl --user` service) lives in the user
+        manager, and plain `journalctl -u` / `systemctl show` cannot see it: the journal
+        call returns nothing and `show` reports ActiveEnterTimestampMonotonic=0 with exit
+        status 0, so the log panel goes blank and the uptime reads 0m without any error.
+        --user-unit forces the user manager. Otherwise it is chosen only when the system
+        unit is "not-found" AND the user unit is "loaded", so a system unit behaves
+        exactly as before. Decided once and cached: it costs two `systemctl` calls.
+        """
+        if self._scope is None:
+            scope = []
+            if getattr(self.args, "user_unit", False):
+                scope = ["--user"]
+            elif (unit_load_state(self.args.unit) == "not-found"
+                  and unit_load_state(self.args.unit, user=True) == "loaded"):
+                scope = ["--user"]
+            self._scope = scope
+        return self._scope
+
+    def _status_cmd(self):
+        """The `systemctl status` line for the recovery hint, in the unit's own manager."""
+        return " ".join(["systemctl"] + self._unit_scope() + ["status", self.args.unit])
 
     def read_log(self):
         """Tail the server's journal. Cheap enough to refresh every few seconds."""
         if self.args.no_log:
             return []
         try:
-            r = subprocess.run(["journalctl", "-u", self.args.unit, "-n", str(self.args.log_lines),
+            r = subprocess.run(["journalctl"] + self._unit_scope() + ["-u", self.args.unit, "-n", str(self.args.log_lines),
                                 "--no-pager", "-o", "cat"], capture_output=True, text=True, timeout=4)
             return [l for l in r.stdout.splitlines() if l.strip()][-self.args.log_lines:]
         except Exception:
@@ -903,7 +929,7 @@ class App:
         still llama-server, so nothing changes for the llama.cpp case.
         """
         try:
-            ts = subprocess.run(["systemctl", "show", self.args.unit,
+            ts = subprocess.run(["systemctl"] + self._unit_scope() + ["show", self.args.unit,
                                  "-p", "ActiveEnterTimestampMonotonic", "--value"],
                                 capture_output=True, text=True, timeout=3).stdout.strip()
             return int(ts) / 1e6 if ts else None
@@ -954,7 +980,7 @@ class App:
             return self._gufo_facts
         facts = {}
         try:
-            r = subprocess.run(["journalctl", "-u", self.args.unit, "--no-pager", "-o", "cat",
+            r = subprocess.run(["journalctl"] + self._unit_scope() + ["-u", self.args.unit, "--no-pager", "-o", "cat",
                                 "-n", "4000"], capture_output=True, text=True, timeout=6)
             for line in r.stdout.splitlines():
                 got = spec_from_journal_line(line)
@@ -1309,7 +1335,7 @@ class App:
         elif stale:
             H.append(p.paint("  " + stale, p.bred))
             H.append(p.paint("  " + (snap.get("hint")
-                                     or "check: systemctl status %s" % self.args.unit), p.grey))
+                                     or "check: %s" % self._status_cmd()), p.grey))
             return H, B, F
 
         act = snap.get("active")
@@ -1988,6 +2014,20 @@ def scroll_delta_mouse(kind):
 # CLI
 # --------------------------------------------------------------------------------------
 
+def unit_load_state(unit, user=False):
+    """systemd's LoadState for a unit ("loaded", "not-found", ...), or None if unknown.
+
+    None covers no systemd at all (macOS, a container) and a user manager that is not
+    running, so neither can push the scope to --user.
+    """
+    try:
+        return subprocess.run(["systemctl"] + (["--user"] if user else [])
+                              + ["show", unit, "-p", "LoadState", "--value"],
+                              capture_output=True, text=True, timeout=3).stdout.strip() or None
+    except Exception:
+        return None
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="llamacpp-top",
@@ -2041,6 +2081,10 @@ notes:
                    help="render N frames then exit (for tests/screenshots; 0 = run until Ctrl+C)")
     p.add_argument("--unit", default=os.environ.get("LLAMACPP_TOP_UNIT", "llama-server"),
                    help="systemd unit to tail for the log panel (default llama-server)")
+    p.add_argument("--user-unit", action="store_true",
+                   default=os.environ.get("LLAMACPP_TOP_USER_UNIT", "") not in ("", "0"),
+                   help="--unit is a systemd user unit (systemctl --user); detected "
+                        "automatically when only the user unit exists")
     p.add_argument("--log-lines", type=int, default=6, help="log lines to show (default 6)")
     p.add_argument("--no-log", action="store_true", help="hide the log panel")
     p.add_argument("--no-color", dest="color", action="store_false", default=None,

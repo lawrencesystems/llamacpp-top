@@ -1412,5 +1412,103 @@ class TestMultiGpuNvidia(unittest.TestCase):
         self.assertNotIn("no GPU telemetry found", text)
 
 
+
+class TestSystemdUserUnit(unittest.TestCase):
+    """A llama-server run as a systemd USER unit (rootless Podman Quadlet, #3).
+
+    Plain `journalctl -u` / `systemctl show` only see system units, so without --user
+    the log panel was blank and the uptime read 0m, with no error to say why.
+    """
+
+    def setUp(self):
+        self.calls = []
+        self.states = {}                       # (unit, user) -> LoadState
+        self._old_state, self._old_run = lt.unit_load_state, lt.subprocess.run
+        lt.unit_load_state = lambda unit, user=False: self.states.get((unit, user))
+
+        def fake_run(cmd, **kw):
+            self.calls.append(cmd)
+            out = "12345678\n" if "ActiveEnterTimestampMonotonic" in cmd else "a log line\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        lt.subprocess.run = fake_run
+
+    def tearDown(self):
+        lt.unit_load_state, lt.subprocess.run = self._old_state, self._old_run
+
+    def _app(self, *extra):
+        return lt.App(lt.build_parser().parse_args(["--port", "9"] + list(extra)))
+
+    def _systemd_calls(self):
+        return [c for c in self.calls if c and c[0] in ("journalctl", "systemctl")]
+
+    def test_a_system_unit_is_queried_exactly_as_before(self):
+        self.states = {("llama-server", False): "loaded", ("llama-server", True): "loaded"}
+        app = self._app()
+        app.read_log()
+        for c in self._systemd_calls():
+            self.assertNotIn("--user", c)
+        self.assertIn("systemctl status llama-server", app._status_cmd())
+
+    def test_only_a_user_unit_switches_every_call_to_the_user_manager(self):
+        self.states = {("llama-server", False): "not-found", ("llama-server", True): "loaded"}
+        app = self._app()
+        self.assertEqual(app.read_log(), ["a log line"])
+        calls = self._systemd_calls()
+        self.assertTrue(any(c[0] == "journalctl" for c in calls))
+        self.assertTrue(any(c[0] == "systemctl" for c in calls))
+        for c in calls:
+            self.assertEqual(c[1], "--user", c)
+        self.assertEqual(app._status_cmd(), "systemctl --user status llama-server")
+        self.assertEqual(app.svc_start, 12.345678)
+
+    def test_the_hint_names_the_user_manager(self):
+        self.states = {("llama-server", False): "not-found", ("llama-server", True): "loaded"}
+        _, what_to_do = self._app()._explain(lt.ServerError("URLError: refused"))
+        self.assertIn("systemctl --user status llama-server", what_to_do)
+
+    def test_neither_manager_knowing_the_unit_keeps_the_system_default(self):
+        # e.g. llama-server started by hand, or no systemd at all (macOS, a container)
+        self.states = {("llama-server", False): "not-found", ("llama-server", True): "not-found"}
+        self.assertEqual(self._app()._unit_scope(), [])
+        self.states = {}
+        self.assertEqual(self._app()._unit_scope(), [])
+
+    def test_the_flag_forces_the_user_manager_without_probing(self):
+        probed = []
+        lt.unit_load_state = lambda unit, user=False: probed.append(user)
+        self.assertEqual(self._app("--user-unit")._unit_scope(), ["--user"])
+        self.assertEqual(probed, [])
+
+    def test_the_env_var_sets_the_flag(self):
+        old = os.environ.get("LLAMACPP_TOP_USER_UNIT")
+        try:
+            os.environ["LLAMACPP_TOP_USER_UNIT"] = "1"
+            self.assertTrue(lt.build_parser().parse_args([]).user_unit)
+            os.environ["LLAMACPP_TOP_USER_UNIT"] = "0"
+            self.assertFalse(lt.build_parser().parse_args([]).user_unit)
+        finally:
+            if old is None:
+                os.environ.pop("LLAMACPP_TOP_USER_UNIT", None)
+            else:
+                os.environ["LLAMACPP_TOP_USER_UNIT"] = old
+
+    def test_the_scope_is_decided_once(self):
+        probes = []
+        lt.unit_load_state = lambda unit, user=False: probes.append(user) or (
+            "loaded" if user else "not-found")
+        app = self._app()
+        for _ in range(5):
+            app.read_log()
+        self.assertEqual(len(probes), 2)
+
+    def test_the_gufo_journal_is_read_from_the_same_manager(self):
+        self.states = {("gufo", False): "not-found", ("gufo", True): "loaded"}
+        app = self._app("--unit", "gufo")
+        app.gufo_journal_facts()
+        j = [c for c in self.calls if c[0] == "journalctl"]
+        self.assertTrue(j)
+        self.assertTrue(all(c[1] == "--user" for c in j))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
