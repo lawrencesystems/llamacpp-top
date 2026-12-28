@@ -179,6 +179,10 @@ Flask and Waitress, not Python's `http.server`; install the optional `serve` ext
 described above. The interface is organized into model, slot, throughput, hardware, and
 activity cards rather than a terminal text frame.
 
+![Fictitious llamacpp-top web dashboard with demo models, metrics, hardware, and logs](docs/dashboard-web-example.png)
+
+*Dummy-data example (top of the page) — no live server or real hardware telemetry.*
+
 ```sh
 llamacpp-top --serve
 # http://127.0.0.1:8081
