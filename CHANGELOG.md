@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **A `llama-server` run as a systemd user unit now gets its log panel and uptime.**
+  Rootless Podman Quadlets, and anything else started with `systemctl --user`, live in the
+  user manager, which plain `journalctl -u` and `systemctl show` cannot see. The journal
+  call came back empty, and `show` reported `ActiveEnterTimestampMonotonic=0` with exit
+  status 0, so the log panel was blank, the header read `service up 0m`, and nothing said
+  why. The same lookup feeds the log-age arithmetic and the Gufo journal facts. When the
+  system unit is `not-found` and the user unit is `loaded`, every `journalctl`/`systemctl`
+  call now adds `--user`, and so does the `systemctl status` recovery hint. This is decided
+  once at startup. A system unit is queried exactly as before. (Reported in #3.)
+
+### Added
+- **`--user-unit`** (env `LLAMACPP_TOP_USER_UNIT=1`) forces the user manager, for a box
+  where a system unit and a user unit share the name.
+
+### Tests
+- 158 tests (was 150): system unit unchanged, user-only unit switches every call and the
+  hint, neither manager knowing the unit keeps the system default, the flag and env var
+  skip the probe, the scope is probed once, and the Gufo journal follows the same scope.
+
 ## 0.4.1
 
 ### Fixed

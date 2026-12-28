@@ -149,6 +149,7 @@ llamacpp-top --port 8081 --unit gufo     a Gufo server, one model per process
 | `--raw` | dump raw metrics and exit |
 | `--frames N` | render N frames then exit (tests, screenshots) |
 | `--unit NAME` | systemd unit to tail for the log panel (default `llama-server`; pass `gufo` on a Gufo box, which is also what lets its draft depth be read) |
+| `--user-unit` | `--unit` is a systemd **user** unit (`systemctl --user`, e.g. a rootless Podman Quadlet). Detected automatically when only the user unit exists; this forces it (env `LLAMACPP_TOP_USER_UNIT=1`) |
 | `--log-lines N` | log lines to show (default 6) |
 | `--no-log` | hide the log panel |
 | `--no-mouse` | disable mouse-wheel scrolling (keeps click-drag for text selection) |
@@ -239,6 +240,7 @@ When stdout is not a terminal the live view refuses to run — use `--once` (or
 | Spec column reads `not reported` | The engine publishes no spec type. On Gufo that is expected unless `--unit` names its unit, which is where the setting is logged. |
 | `by draft position: not published by this engine` | Not a fault — Gufo reports draft totals only. See [Notes](#notes-and-limitations). |
 | Panels are empty but the header works | `--metrics` again; the counters come from that endpoint. |
+| Log panel empty, header says `service up 0m` | The unit is not visible to plain `journalctl -u` / `systemctl show`. A user unit is picked up automatically when the system unit does not exist; if both exist, pass `--user-unit`. |
 | Power looks high right after a burst | The GPU power sensor is averaged and lags ~10-30 s. Let it settle. |
 
 ## Tests
