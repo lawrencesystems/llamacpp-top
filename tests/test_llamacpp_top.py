@@ -8,6 +8,7 @@ port, which is enough to check that failure paths stay actionable.
 """
 
 import importlib.util
+import json
 import os
 import pathlib
 import subprocess
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MODULE = ROOT / "llamacpp_top.py"
@@ -61,6 +63,11 @@ class TestFormatting(unittest.TestCase):
         for frac in (None, -1, 0, 0.5, 1, 2):
             self.assertEqual(len(lt.bar(frac, 18)), 18)
 
+    def test_bar_rejects_non_finite_values(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                self.assertEqual(lt.bar(value, 10), lt.bar(None, 10))
+
     def test_bar_emits_no_escapes_when_colour_is_off(self):
         pal = lt.Palette(False)
         self.assertNotIn("\033", lt.bar(0.5, 10, pal, pal.red))
@@ -69,6 +76,98 @@ class TestFormatting(unittest.TestCase):
         self.assertEqual(lt.spark([]), "")
         self.assertEqual(lt.spark([1, 1, 1]), "\u2581\u2581\u2581")   # flat: no divide by zero
         self.assertEqual(len(lt.spark([1, 2, 3, 4, 5], width=3)), 3)
+
+    def test_spark_rejects_non_finite_values(self):
+        self.assertEqual(
+            lt.spark([1, float("inf"), 2, float("nan"), float("-inf")]), "▁█")
+        self.assertEqual(lt.spark([float("nan"), float("inf")]), "")
+
+
+class TestHistoryFinite(unittest.TestCase):
+    def test_push_history_stores_missing_for_non_finite_values(self):
+        app = make_app("--no-log")
+        snap = {
+            "hw": {"power": float("inf"), "mem_used": float("nan"), "temp": float("-inf")},
+            "resident": [{"id": "m", "slots": []}],
+        }
+        rates = {
+            "live_tps": float("inf"), "gen_tps": float("nan"),
+            "per_model": {"m": {"live_tps": float("-inf"), "gen_tps": float("inf")}},
+        }
+        app.push_history(snap, rates)
+        self.assertEqual(list(app.hist["tps"]), [None])
+        self.assertEqual(list(app.hist["power"]), [None])
+        self.assertEqual(list(app.hist["mem"]), [None])
+        self.assertEqual(list(app.hist["temp"]), [None])
+        self.assertEqual(list(app.hist_pm["m"]), [None])
+
+
+class TestNonFiniteSlotRates(unittest.TestCase):
+    def test_two_polls_reject_non_finite_slots_and_keep_finite_rates(self):
+        def run_two_polls(second_decoded):
+            app = make_app("--no-log")
+
+            class Fake:
+                def __init__(self):
+                    self.calls = 0
+
+                def models(self):
+                    return [{"id": "m", "status": {"value": "loaded"}}]
+
+                def metrics(self, model=None):
+                    return ""
+
+                def slots(self, model=None):
+                    self.calls += 1
+                    decoded = "10" if self.calls == 1 else second_decoded
+                    return json.loads(
+                        '[{"id": 0, "n_ctx": 100, "n_prompt_tokens": 0, '
+                        '"is_processing": true, "next_token": '
+                        '[{"n_decoded": %s}]}]' % decoded)
+
+            app.srv = Fake()
+            first = app.poll()
+            first["ts"] = 1000.0
+            first_rates = app.rates(first)
+            app.push_history(first, first_rates)
+            second = app.poll()
+            second["ts"] = 1001.0
+            second_rates = app.rates(second)
+            app.push_history(second, second_rates)
+            return app, second, second_rates
+
+        finite_app, _, finite_rates = run_two_polls("15")
+        self.assertEqual(finite_rates["live_tps"], 5.0)
+        self.assertEqual(finite_rates["per_model"]["m"]["live_tps"], 5.0)
+        self.assertEqual(list(finite_app.hist["tps"]), [None, 5.0])
+
+        app, second, rates = run_two_polls("1e999")
+        self.assertIsNone(rates.get("live_tps"))
+        self.assertIsNone(rates["per_model"]["m"].get("live_tps"))
+        self.assertEqual(second["resident"][0]["slot_decoded"], {})
+        self.assertEqual(list(app.hist["tps"]), [None, None])
+        self.assertEqual(list(app.hist_pm["m"]), [None, None])
+        self.assertEqual(lt.spark(list(app.hist["tps"])), "")
+
+
+class TestServerAddress(unittest.TestCase):
+    def test_url_host_preserves_https_and_uses_its_default_port(self):
+        srv = lt.Server("https://gufo.tail5cbee6.ts.net", 8080)
+        self.assertEqual(srv.base, "https://gufo.tail5cbee6.ts.net")
+
+    def test_explicit_port_is_used_when_url_has_no_port(self):
+        args = lt.build_parser().parse_args(
+            ["--host", "https://example", "--port", "8443"])
+        app = lt.App(args)
+        self.assertEqual(app.srv.base, "https://example:8443")
+
+    def test_environment_port_is_explicit_for_url_host(self):
+        for value in ("8443", "8080"):
+            with self.subTest(port=value), mock.patch.dict(
+                    os.environ, {"LLAMACPP_TOP_PORT": value}):
+                args = lt.build_parser().parse_args(["--host", "https://example"])
+                app = lt.App(args)
+                self.assertEqual(app.srv.base, "https://example:" + value)
 
 
 class TestLogAge(unittest.TestCase):
@@ -228,6 +327,26 @@ class TestCli(unittest.TestCase):
         self.assertEqual(a.frames, 0)
         self.assertFalse(a.once)
         self.assertFalse(a.no_log)
+
+    def test_serve_defaults_and_listener_options(self):
+        a = lt.build_parser().parse_args([])
+        self.assertFalse(a.serve)
+        self.assertEqual(a.port, 8080)
+        self.assertEqual(a.serve_host, "127.0.0.1")
+        self.assertEqual(a.serve_port, 8081)
+
+        help_text = " ".join(lt.build_parser().format_help().split())
+        self.assertIn("API server port (default 8080;", help_text)
+        self.assertIn("web interface port (default 8081)", help_text)
+        with mock.patch.dict(os.environ, {"LLAMACPP_TOP_SERVE_PORT": "9092"}):
+            a = lt.build_parser().parse_args([])
+            self.assertEqual(a.serve_port, 9092)
+
+        a = lt.build_parser().parse_args(
+            ["--serve", "--serve-host", "0.0.0.0", "--serve-port", "9090"])
+        self.assertTrue(a.serve)
+        self.assertEqual(a.serve_host, "0.0.0.0")
+        self.assertEqual(a.serve_port, 9090)
 
     def test_version_and_help_exit_zero(self):
         for flag in ("--version", "--help"):

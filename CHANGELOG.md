@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Optional browser dashboard with `--serve`.** The existing dashboard is also available
+  as a responsive, structured web interface using Flask and Waitress, with in-place
+  background refresh via `fetch()` and a manual **Refresh** button. It binds to
+  `127.0.0.1:8081` by default; `--serve-host` and `--serve-port` (plus their
+  `LLAMACPP_TOP_SERVE_HOST` / `LLAMACPP_TOP_SERVE_PORT` environment variables) change the
+  listener. The API `--port` remains `8080`, so a local API already using `8080` and the
+  web listener can coexist without a collision; terminal use remains standard-library-only.
+  Install the optional `serve` extra for web mode.
+- **HTTP(S) API URL targets.** `--host` accepts a complete `http://` or `https://` URL,
+  preserving its scheme and an explicit URL port. Explicit `--port` or
+  `LLAMACPP_TOP_PORT` values fill a missing URL port.
+
+### Fixed
+- Web listener failures and invalid API/listener ports now produce clean command-line
+  errors instead of tracebacks. `--serve` rejects incompatible one-shot modes.
+- Manual Refresh cancels the pending poll timer. Non-finite Prometheus samples and
+  `/slots` JSON counters, including derived rates and terminal history values, are treated
+  as missing instead of crashing dashboard rendering. Non-finite ratios and sampling
+  parameters remain unknown, including when finite counters overflow during ratio arithmetic,
+  and `--once --json` emits strict JSON with non-finite values replaced by `null`.
+- URL userinfo and malformed HTTP(S) targets are rejected with clean errors that do not
+  expose embedded credentials, including errors raised during URL parsing.
+- Environment-supplied API ports retain their explicit meaning for URL hosts, including
+  `LLAMACPP_TOP_PORT=8080`.
+
+### Tests
+- 190 tests with the optional web dependencies; web tests are skipped when they are not
+  installed. Added coverage for browser rendering, in-place fragment refreshes, concurrent
+  requests, URL/port handling, listener options, listener failures, timer behavior,
+  non-finite metrics, credential-safe URL validation, and strict JSON output.
+
 ## 0.4.4
 
 ### Fixed

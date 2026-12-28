@@ -24,6 +24,12 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+serve = [
+    "Flask>=2.2,<4",
+    "waitress>=2.1,<4",
+]
+
 [project.urls]
 Homepage = "https://github.com/lawrencesystems/llamacpp-top"
 Issues = "https://github.com/lawrencesystems/llamacpp-top/issues"
