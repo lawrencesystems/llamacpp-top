@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llamacpp-top"
-version = "0.4.1"
+version = "0.4.4"
 description = "A top-style TUI for llama.cpp servers and the Gufo engine, router mode included"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -23,6 +23,12 @@ classifiers = [
     "Topic :: System :: Monitoring",
 ]
 dependencies = []
+
+[project.optional-dependencies]
+serve = [
+    "Flask>=2.2,<4",
+    "waitress>=2.1,<4",
+]
 
 [project.urls]
 Homepage = "https://github.com/lawrencesystems/llamacpp-top"

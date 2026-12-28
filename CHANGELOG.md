@@ -1,6 +1,71 @@
 # Changelog
 
-## 0.4.1
+## Unreleased
+
+### Added
+- **Optional browser dashboard with `--serve`.** The existing dashboard is also available
+  as a responsive, structured web interface using Flask and Waitress, with in-place
+  background refresh via `fetch()` and a manual **Refresh** button. It binds to
+  `127.0.0.1:8081` by default; `--serve-host` and `--serve-port` (plus their
+  `LLAMACPP_TOP_SERVE_HOST` / `LLAMACPP_TOP_SERVE_PORT` environment variables) change the
+  listener. The API `--port` remains `8080`, so a local API already using `8080` and the
+  web listener can coexist without a collision; terminal use remains standard-library-only.
+  Install the optional `serve` extra for web mode.
+- **HTTP(S) API URL targets.** `--host` accepts a complete `http://` or `https://` URL,
+  preserving its scheme and an explicit URL port. Explicit `--port` or
+  `LLAMACPP_TOP_PORT` values fill a missing URL port.
+
+### Fixed
+- Web listener failures and invalid API/listener ports now produce clean command-line
+  errors instead of tracebacks. `--serve` rejects incompatible one-shot modes.
+- Manual Refresh cancels the pending poll timer. Non-finite Prometheus samples and
+  `/slots` JSON counters, including derived rates and terminal history values, are treated
+  as missing instead of crashing dashboard rendering. Non-finite ratios and sampling
+  parameters remain unknown, including when finite counters overflow during ratio arithmetic,
+  and `--once --json` emits strict JSON with non-finite values replaced by `null`.
+- URL userinfo and malformed HTTP(S) targets are rejected with clean errors that do not
+  expose embedded credentials, including errors raised during URL parsing.
+- Environment-supplied API ports retain their explicit meaning for URL hosts, including
+  `LLAMACPP_TOP_PORT=8080`.
+
+### Tests
+- 190 tests with the optional web dependencies; web tests are skipped when they are not
+  installed. Added coverage for browser rendering, in-place fragment refreshes, concurrent
+  requests, URL/port handling, listener options, listener failures, timer behavior,
+  non-finite metrics, credential-safe URL validation, and strict JSON output.
+
+## 0.4.4
+
+### Fixed
+- **The `llama-server --version` fallback actually works now.** `llama_print_build_info()`
+  writes its `version: <build> (...)` line to **stderr**, not stdout, so the probe added in
+  0.4.1 read an empty string and reported no build at all. It now reads both streams. Found
+  by running the probe against a real llama-server (b13729) instead of a fixture: with the
+  binary on `PATH` and no `/opt/llama.cpp/VERSION`, the old code returned `''`.
+
+## 0.4.3
+
+### Added
+- **NVIDIA multi-GPU telemetry.** A box with more than one card now gets a block per GPU in
+  the Hardware panel -- load, VRAM, power, temperature and SM clock for each -- instead of
+  only the first card's figures. `nvidia-smi` returns one CSV line per card and the tool
+  read `splitlines()[0]`, so every card after the first was invisible. A single card keeps
+  the previous single-GPU layout, and the memory-trend sparkline still tracks card 0.
+  (Reported in #1.)
+
+### Fixed
+- **One `[N/A]` field no longer blanks the whole GPU panel.** Mining and compute cards (the
+  CMP series especially) return `[N/A]` for values the driver does not expose -- `power.draw`
+  and `clocks.sm` above all. The parser did `int(float(f[i]))` across every field at once, so
+  a single unreadable field raised, the bare `except` swallowed it, and the panel went empty
+  rather than showing the fields it *could* read. Each field is now parsed on its own and an
+  unreadable one is omitted. (Reported in #1.)
+
+### Tests
+- 150 tests (was 143): the two-card CSV shape, per-field `[N/A]` tolerance, the per-GPU
+  rendering, and the single-card layout staying exactly as it was.
+
+## 0.4.2
 
 ### Fixed
 - **A single-model `llama-server` is no longer shown as unloaded.** A plain
@@ -16,30 +81,11 @@
   build blank. It now prefers the server's own `/props` `build_info`, which is correct for
   a remote `--host` too, and falls back to a LOCAL source (`/opt/llama.cpp/VERSION`, then
   `llama-server --version`) only when the server IS this machine, so a remote box can
-  never be labelled with the local binary's build. Note that `llama_print_build_info()`
-  writes its `version: <build> (...)` line to **stderr**, not stdout, so the probe reads
-  both streams. (Reported in #1.)
-- **One `[N/A]` field no longer blanks the whole GPU panel.** Mining and compute cards (the
-  CMP series especially) return `[N/A]` for values the driver does not expose -- `power.draw`
-  and `clocks.sm` above all, and a GB10 returns it for `memory.used`/`memory.total` -- and
-  the parser did `int(float(f[i]))` across every field at once, so a single unreadable field
-  raised, the bare `except` swallowed it, and the panel went empty rather than showing the
-  fields it *could* read. Each field is now parsed on its own and an unreadable one is
-  omitted. (Reported in #1.)
-
-### Added
-- **NVIDIA multi-GPU telemetry.** A box with more than one card now gets a block per GPU in
-  the Hardware panel -- load, VRAM, power, temperature and SM clock for each -- instead of
-  only the first card's figures. `nvidia-smi` returns one CSV line per card and the tool
-  read `splitlines()[0]`, so every card after the first was invisible. A single card keeps
-  the previous single-GPU layout, and the memory-trend sparkline still tracks card 0.
-  (Reported in #1.)
+  never be labelled with the local binary's build. (Reported in #1.)
 
 ### Tests
-- 150 tests (was 132): the single-model `/v1/models` shape exactly as llama.cpp emits it,
-  the build-resolution order including the remote-host case, the two-card `nvidia-smi` CSV
-  shape, per-field `[N/A]` tolerance, the per-GPU rendering, and the single-card layout
-  staying exactly as it was.
+- 143 tests (was 132): the single-model `/v1/models` shape exactly as llama.cpp emits it,
+  and the build-resolution order, including the remote-host case.
 
 ## 0.4.0
 

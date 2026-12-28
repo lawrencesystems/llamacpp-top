@@ -2,13 +2,14 @@
 """llamacpp-top — a top-style TUI for llama.cpp servers, router mode included, and for
 the Gufo engine on the same API.
 
-Single file, standard library only, no web server and no extra port: it reads the
-server's own HTTP API and the host's sysfs/hwmon, and draws in your terminal.
+Terminal use is standard library only. With --serve, an optional Flask + Waitress
+web interface displays the same dashboard and refreshes it in the browser:
 
     llamacpp-top                 live dashboard (Ctrl+C to quit)
     llamacpp-top --once          one snapshot, plain, for scripts/cron
     llamacpp-top --raw           dump raw Prometheus metrics for the loaded model
     llamacpp-top -i 1            refresh every second
+    llamacpp-top --serve         web dashboard on 127.0.0.1:8081
 
 Why another one: llama-server in ROUTER mode requires ?model=<id> on /metrics and
 /slots, which most monitors get wrong (they see HTTP 400). This treats router mode as
@@ -39,16 +40,19 @@ precisely to be tuned against, cannot be reproduced there and is labelled as abs
 Licence: MIT.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.4"
 
 import argparse
 import glob
+import html
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -111,6 +115,57 @@ def arg_int(value):
         return None
 
 
+def _finite_int(value):
+    try:
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        return int(number)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _finite_float(value):
+    """Return a finite float, or None for missing and non-finite values."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _finite_or_none(value):
+    """Preserve finite numeric values and turn invalid ones into missing data."""
+    return value if _finite_float(value) is not None else None
+
+
+def _slot_param_text(value, digits=2, integer=False):
+    """Format a slot sampling value without allowing non-finite numbers through."""
+    number = _finite_int(value) if integer else _finite_float(value)
+    if number is None:
+        return "—"
+    return str(number) if integer else ("%.*f" % (digits, number))
+
+
+def _json_safe(value):
+    """Recursively replace non-finite floats with JSON null."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        safe = {}
+        for key, item in value.items():
+            if isinstance(key, float) and not math.isfinite(key):
+                key = "null"
+            elif not isinstance(key, (str, int, float, bool)) and key is not None:
+                # Internal slot-decode keys are tuples; JSON object keys must be scalar.
+                key = str(_json_safe(key))
+            safe[key] = _json_safe(item)
+        return safe
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def gib(b, width=6):
     try:
         return "%*.1f GiB" % (width, b / 1073741824)
@@ -135,6 +190,7 @@ def dur(seconds):
 
 
 def bar(frac, width=18, pal=None, colour=None, filled="█", empty="░"):
+    frac = _finite_float(frac)
     frac = 0.0 if frac is None else max(0.0, min(1.0, frac))
     n = int(round(frac * width))
     s = filled * n + empty * (width - n)
@@ -146,15 +202,28 @@ def bar(frac, width=18, pal=None, colour=None, filled="█", empty="░"):
 SPARK = "▁▂▃▄▅▆▇█"
 
 
+def _spark_range(values):
+    """Return values, minimum, and a finite span safe for normalization."""
+    if not values:
+        return [], 0.0, 1.0
+    lo, hi = min(values), max(values)
+    span = _finite_float(hi - lo)
+    if span is None:
+        scale = max(abs(lo), abs(hi), 1.0)
+        values = [value / scale for value in values]
+        lo, hi = min(values), max(values)
+        span = _finite_float(hi - lo)
+    return values, lo, span or 1.0
+
+
 def spark(values, width=None):
     """Block-character sparkline. Values are normalised to their own range."""
-    vals = [v for v in values if isinstance(v, (int, float))]
+    vals = [v for v in values if isinstance(v, (int, float)) and _finite_float(v) is not None]
     if not vals:
         return ""
     if width and len(vals) > width:
         vals = vals[-width:]
-    lo, hi = min(vals), max(vals)
-    span = (hi - lo) or 1.0
+    vals, lo, span = _spark_range(vals)
     return "".join(SPARK[min(len(SPARK) - 1, int((v - lo) / span * (len(SPARK) - 1)))] for v in vals)
 
 
@@ -168,6 +237,21 @@ class ServerError(Exception):
     def __init__(self, msg, code=None):
         super().__init__(msg)
         self.code = code
+
+
+def _validate_port(value, label="port"):
+    """Return a TCP port, or raise the error type used by the CLI handlers."""
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        port = int(value)
+        if port != value:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise ServerError("invalid %s: expected an integer from 1 to 65535" % label) from None
+    if not 1 <= port <= 65535:
+        raise ServerError("invalid %s: expected an integer from 1 to 65535" % label)
+    return port
 
 
 KEY_CANDIDATES = [
@@ -337,8 +421,50 @@ class EngineCaps:
 class Server:
     """llama.cpp or Gufo client; works in single-model mode and in router mode."""
 
-    def __init__(self, host="127.0.0.1", port=8080, key=None, timeout=5.0, engine="auto"):
-        self.base = "http://%s:%d" % (host, port)
+    def __init__(self, host="127.0.0.1", port=8080, key=None, timeout=5.0, engine="auto",
+                 port_explicit=None):
+        port = _validate_port(port, "server port")
+        if not isinstance(host, str):
+            raise ServerError("invalid server address: host must be text")
+        raw_host = host if isinstance(host, str) else ""
+        authority = raw_host
+        if "://" in raw_host:
+            authority = raw_host.split("://", 1)[1]
+            for delimiter in ("/", "?", "#"):
+                authority = authority.split(delimiter, 1)[0]
+        # Only authority userinfo is dangerous; '@' in a path/query is valid.
+        if "@" in authority:
+            raise ServerError("invalid server address: URL userinfo is not supported")
+        try:
+            parsed = urllib.parse.urlsplit(host)
+        except (TypeError, ValueError):
+            # urlsplit errors can include the original netloc, including credentials.
+            raise ServerError("invalid server address") from None
+        try:
+            if parsed.scheme in ("http", "https"):
+                if parsed.username is not None or parsed.password is not None:
+                    raise ValueError("URL userinfo is not supported")
+                if not parsed.netloc or not parsed.hostname:
+                    raise ValueError("URL host is required")
+                # A URL without a port uses its scheme default (443 for HTTPS), not the
+                # CLI's API default of 8080. An explicit --port fills that missing port;
+                # a port already present in the URL remains authoritative.
+                if parsed.netloc.rsplit("@", 1)[-1].endswith(":"):
+                    raise ValueError("empty port")
+                url_port = parsed.port
+                if url_port is not None:
+                    url_port = _validate_port(url_port, "server URL port")
+                if port_explicit is None:
+                    port_explicit = port != 8080
+                netloc = parsed.netloc
+                if url_port is None and port_explicit:
+                    netloc = "%s:%d" % (netloc, port)
+                self.base = urllib.parse.urlunsplit(
+                    (parsed.scheme, netloc, parsed.path.rstrip("/"), "", ""))
+            else:
+                self.base = "http://%s:%d" % (host, port)
+        except (TypeError, ValueError) as e:
+            raise ServerError("invalid server address: %s" % e) from None
         self.key = key
         self.timeout = timeout
         self.engine = engine          # "auto" | "llamacpp" | "gufo"
@@ -612,6 +738,8 @@ def parse_prometheus(text):
             val = float(m.group("value"))
         except ValueError:
             continue
+        if not math.isfinite(val):
+            continue
         labels = dict(_LABEL.findall(m.group("labels") or ""))
         scalars[name] = val
         if labels:
@@ -847,7 +975,8 @@ class App:
             sys.exit(2)
         key, self.key_source = discover_key(args.key, args.key_file)
         self.srv = Server(args.host, args.port, key, timeout=args.timeout,
-                          engine=getattr(args, "engine", "auto"))
+                          engine=getattr(args, "engine", "auto"),
+                          port_explicit=getattr(args, "port_explicit", None))
         self.hw = Hardware()
         self.hist = {"tps": deque(maxlen=args.history), "power": deque(maxlen=args.history),
                      "mem": deque(maxlen=args.history), "temp": deque(maxlen=args.history),
@@ -1055,7 +1184,9 @@ class App:
             dec = {}
             for s in (d.get("slots") or []):
                 if s.get("is_processing"):
-                    dec[(s.get("id"), s.get("id_task"))] = slot_next_token(s).get("n_decoded") or 0
+                    decoded = slot_next_token(s).get("n_decoded") or 0
+                    if _finite_or_none(decoded) is not None:
+                        dec[(s.get("id"), s.get("id_task"))] = decoded
             d["slot_decoded"] = dec
             residents.append(d)
 
@@ -1102,12 +1233,16 @@ class App:
             mid = m["id"]
             p = prev_by_id.get(mid)
             pm = {"gen_tps": None, "pp_tps": None, "interval_accept_pct": None,
-                  "interval_drafts": 0, "live_tps": None}
+                  "interval_drafts": None, "live_tps": None}
             if p:
                 sc, ps = m.get("scalars") or {}, p.get("scalars") or {}
 
                 def delta(name, tgt=sc, src=ps):
-                    return tgt.get(name, 0) - src.get(name, 0)
+                    current = _finite_or_none(tgt.get(name))
+                    previous = _finite_or_none(src.get(name))
+                    if current is None or previous is None:
+                        return None
+                    return current - previous
 
                 dgen = delta("tokens_predicted_total")
                 dgens = delta("tokens_predicted_seconds_total")
@@ -1115,24 +1250,28 @@ class App:
                 dpps = delta("prompt_seconds_total")
                 ddraft = delta("spec_decode_num_draft_tokens_total")
                 dacc = delta("spec_decode_num_accepted_tokens_total")
-                if dgens > 0:
+                if dgen is not None and dgens is not None and dgens > 0:
                     pm["gen_tps"] = dgen / dgens
-                if dpps > 0:
+                if dpp is not None and dpps is not None and dpps > 0:
                     pm["pp_tps"] = dpp / dpps
                 pm["interval_drafts"], pm["interval_accept"] = ddraft, dacc
-                if ddraft > 0:
+                if ddraft is not None and dacc is not None and ddraft > 0:
                     pm["interval_accept_pct"] = 100.0 * dacc / ddraft
             # live rate from THIS model's slot decode counters (works mid-generation)
-            cur = m.get("slot_decoded") or {}
-            prv = (p.get("slot_decoded") or {}) if p else {}
+            cur = {k: v for k, v in (m.get("slot_decoded") or {}).items()
+                   if _finite_or_none(v) is not None}
+            prv = {k: v for k, v in ((p.get("slot_decoded") or {}) if p else {}).items()
+                   if _finite_or_none(v) is not None}
             if dt > 0 and prv:
                 moved = sum(v - prv[k] for k, v in cur.items() if k in prv and v >= prv[k])
                 if moved > 0:
-                    pm["live_tps"] = moved / dt
+                    pm["live_tps"] = _finite_or_none(moved / dt)
+            for key, value in list(pm.items()):
+                pm[key] = _finite_or_none(value)
             per[mid] = pm
         r["per_model"] = per
         # Box total: the sum of every resident model's live decode rate.
-        live = sum(v["live_tps"] for v in per.values() if v.get("live_tps"))
+        live = _finite_or_none(sum(v["live_tps"] for v in per.values() if v.get("live_tps")))
         if live:
             r["live_tps"] = live
         # Single-model compatibility keys (the first resident), so the existing
@@ -1141,25 +1280,29 @@ class App:
         r["gen_tps"] = first.get("gen_tps")
         r["pp_tps"] = first.get("pp_tps")
         r["interval_accept_pct"] = first.get("interval_accept_pct")
-        r["interval_drafts"] = first.get("interval_drafts", 0)
+        r["interval_drafts"] = first.get("interval_drafts")
         self.prev = snap
         return r
 
     def push_history(self, snap, rates):
         h = snap.get("hw") or {}
         # The box-wide tps sparkline is the SUM of every resident model's live rate.
-        self.hist["tps"].append(rates.get("live_tps") or rates.get("gen_tps"))
-        self.hist["power"].append(h.get("power"))
-        self.hist["mem"].append(h.get("mem_used"))
-        self.hist["temp"].append(h.get("temp"))
+        live = _finite_or_none(rates.get("live_tps"))
+        gen = _finite_or_none(rates.get("gen_tps"))
+        self.hist["tps"].append(live or gen)
+        self.hist["power"].append(_finite_or_none(h.get("power")))
+        self.hist["mem"].append(_finite_or_none(h.get("mem_used")))
+        self.hist["temp"].append(_finite_or_none(h.get("temp")))
         busy = 0
         # Per-model history, so each model's throughput panel shows ITS own trend
         # rather than the box total.
         rates_pm = rates.get("per_model") or {}
         for m in (snap.get("resident") or []):
             pm = rates_pm.get(m["id"]) or {}
+            live = _finite_or_none(pm.get("live_tps"))
+            gen = _finite_or_none(pm.get("gen_tps"))
             self.hist_pm.setdefault(m["id"], deque(maxlen=self.args.history)).append(
-                pm.get("live_tps") or pm.get("gen_tps"))
+                live or gen)
             for s in (m.get("slots") or []):
                 if s.get("is_processing"):
                     busy += 1
@@ -1183,21 +1326,30 @@ class App:
         """
         sc = scalars or {}
         series = series or {}
-        draft = sc.get("spec_decode_num_draft_tokens_total", 0)
-        acc = sc.get("spec_decode_num_accepted_tokens_total", 0)
-        drafts = sc.get("spec_decode_num_drafts_total", 0)
+        draft = _finite_or_none(sc.get("spec_decode_num_draft_tokens_total"))
+        acc = _finite_or_none(sc.get("spec_decode_num_accepted_tokens_total"))
+        drafts = _finite_or_none(sc.get("spec_decode_num_drafts_total"))
         per_pos = []
         for (name, labels), val in series.items():
             if name == "spec_decode_num_accepted_tokens_per_pos_total":
                 lab = dict(labels)
+                val = _finite_or_none(val)
                 if "position" in lab:
                     per_pos.append((int(lab["position"]), val))
         per_pos.sort()
+        overall_pct = None
+        if draft is not None and acc is not None and draft:
+            overall_pct = _finite_float(100.0 * acc / draft)
+        per_pos_pct = [
+            (p, _finite_float(100.0 * val / drafts)
+             if val is not None and drafts is not None and drafts else None)
+            for p, val in per_pos
+        ]
         return {"draft": draft, "accepted": acc, "steps": drafts,
-                "overall_pct": (100.0 * acc / draft) if draft else None,
+                "overall_pct": overall_pct,
                 "draft_depth": draft_depth,
                 "ceiling": (draft_depth + 1) if draft_depth else None,
-                "per_pos": [(p, (100.0 * v / drafts) if drafts else None) for p, v in per_pos]}
+                "per_pos": per_pos_pct}
 
     @staticmethod
     def hints(snap, rates):
@@ -1247,15 +1399,17 @@ class App:
                     break
             if slot_hint:
                 h.append(slot_hint)
-            if sc.get("requests_deferred", 0):
+            deferred = _finite_int(sc.get("requests_deferred", 0))
+            if deferred:
                 h.append(("warn", tag(mid) + "%d request(s) queued - all slots busy; raise --parallel "
-                                      "for more agents" % int(sc["requests_deferred"])))
-            if sc.get("gufo_device_lost_total"):
+                                      "for more agents" % deferred))
+            lost = _finite_int(sc.get("gufo_device_lost_total", 0))
+            if lost:
                 h.append(("warn", tag(mid) + "the engine reported %d lost GPU context(s) - a new "
-                                  "process is the only recovery from that" % int(sc["gufo_device_lost_total"])))
+                                  "process is the only recovery from that" % lost))
             pm = rates_pm.get(mid) or {}
             if (pm.get("interval_accept_pct") is not None and pm["interval_accept_pct"] < 20
-                    and pm.get("interval_drafts", 0) > 50):
+                    and pm.get("interval_drafts") is not None and pm["interval_drafts"] > 50):
                 h.append(("warn", tag(mid) + "acceptance collapsed to %.0f%% this interval - the draft is "
                                       "off-distribution for this workload" % pm["interval_accept_pct"]))
 
@@ -1428,13 +1582,19 @@ class App:
             for s in slots:
                 pr = s.get("params")
                 if s.get("is_processing") and isinstance(pr, dict):
+                    max_tokens = pr.get("max_tokens")
+                    max_tokens_text = (str(max_tokens)
+                                       if _finite_or_none(max_tokens) is not None else "—")
                     sbody.append(p.paint(
-                        "  slot %s sampling: temp %.2f  top_p %.2f  top_k %d  min_p %.2f  repeat %.2f  "
+                        "  slot %s sampling: temp %s  top_p %s  top_k %s  min_p %s  repeat %s  "
                         "max %s  spec %s" % (
-                            s.get("id"), pr.get("temperature", 0) or 0, pr.get("top_p", 0) or 0,
-                            pr.get("top_k", 0) or 0, pr.get("min_p", 0) or 0,
-                            pr.get("repeat_penalty", 0) or 0, pr.get("max_tokens"),
-                            "on" if s.get("speculative") else "off"), p.grey))
+                            s.get("id"),
+                            _slot_param_text(pr.get("temperature", 0)),
+                            _slot_param_text(pr.get("top_p", 0)),
+                            _slot_param_text(pr.get("top_k", 0), integer=True),
+                            _slot_param_text(pr.get("min_p", 0)),
+                            _slot_param_text(pr.get("repeat_penalty", 0)),
+                            max_tokens_text, "on" if s.get("speculative") else "off"), p.grey))
                     break
             if slots:
                 run = int(msc.get("requests_processing", 0))
@@ -1454,13 +1614,24 @@ class App:
                     ppt = msc.get("prompt_tokens_total", 0)
                     pc = msc.get("prompt_tokens_cached_total", 0)
                     gen = msc.get("tokens_predicted_total", 0)
-                    pps = ppt / msc["prompt_seconds_total"] if msc.get("prompt_seconds_total") else 0
-                    gps = gen / msc["tokens_predicted_seconds_total"] if msc.get("tokens_predicted_seconds_total") else 0
-                    hit = 100.0 * pc / (ppt + pc) if (ppt + pc) else 0
+                    pps = (_finite_float(ppt / msc["prompt_seconds_total"])
+                           if msc.get("prompt_seconds_total") else 0.0)
+                    gps = (_finite_float(gen / msc["tokens_predicted_seconds_total"])
+                           if msc.get("tokens_predicted_seconds_total") else 0.0)
+                    pps_text = "—" if pps is None else "%.0f" % pps
+                    gps_text = "—" if gps is None else "%.1f" % gps
+                    ppt_finite = _finite_or_none(msc.get("prompt_tokens_total"))
+                    pc_finite = _finite_or_none(msc.get("prompt_tokens_cached_total"))
+                    hit = None
+                    if ppt_finite is not None and pc_finite is not None:
+                        cache_denominator = _finite_float(ppt_finite + pc_finite)
+                        if cache_denominator:
+                            hit = _finite_float(100.0 * pc_finite / cache_denominator)
+                    hit_text = "—" if hit is None else "%.1f%%" % hit
                     tbody = [
-                        "  prompt    %12s tok  @ %7.0f tok/s avg" % (human(ppt), pps),
-                        "  cache     %12s tok  %5.1f%% of prompt tokens served from cache" % (human(pc), hit),
-                        "  generated %12s tok  @ %7.1f tok/s avg" % (human(gen), gps),
+                        "  prompt    %12s tok  @ %7s tok/s avg" % (human(ppt), pps_text),
+                        "  cache     %12s tok  %s of prompt tokens served from cache" % (human(pc), hit_text),
+                        "  generated %12s tok  @ %7s tok/s avg" % (human(gen), gps_text),
                         "  longest   %12s tok" % human(msc.get("n_tokens_max", 0)),
                     ]
                 sparkline = spark(list(self.hist_pm.get(mid, [])), width=min(40, w - 34))
@@ -1483,15 +1654,22 @@ class App:
                 dbody = []
                 if spec["draft"]:
                     op = spec["overall_pct"]
-                    col = p.bgreen if op and op > 70 else (p.yellow if op and op > 55 else p.bred)
+                    col = (p.grey if op is None else
+                           (p.bgreen if op > 70 else (p.yellow if op > 55 else p.bred)))
+                    op_text = "—" if op is None else "%.1f%%" % op
+                    accepted_text = (human(spec["accepted"])
+                                     if spec["accepted"] is not None else "—")
+                    steps_text = human(spec["steps"]) if spec["steps"] is not None else "—"
                     dbody.append("  accepted  %s  %s/%s draft tokens  (%s steps)" % (
-                        p.paint("%5.1f%%" % op, col), human(spec["accepted"]), human(spec["draft"]), human(spec["steps"])))
-                    if spec["steps"]:
+                        p.paint(op_text, col), accepted_text, human(spec["draft"]), steps_text))
+                    if spec["steps"] and spec["accepted"] is not None:
                         ceiling = spec.get("ceiling")
                         note = ("a draft of %d can yield at most %d" % (spec["draft_depth"], ceiling)
                                 if ceiling else "draft depth not reported by this server")
+                        rate = _finite_float(spec["accepted"] / spec["steps"])
+                        rate_text = "—" if rate is None else "%.2f" % rate
                         dbody.append("  rate      %s accepted tokens per draft round  %s" % (
-                            p.paint("%.2f" % (spec["accepted"] / spec["steps"]), p.bblue),
+                            p.paint(rate_text, p.bblue),
                             p.paint("(%s)" % note, p.grey)))
                     ck, cv = m.get("cache_k"), m.get("cache_v")
                     if ck is None and cv is None:
@@ -1510,9 +1688,12 @@ class App:
                             parts.append("pos%d %s" % (pos, ("%5.1f%%" % pct) if pct is not None else "  n/a"))
                         dbody.append("  by draft position: " + "   ".join(parts))
                         if len(spec["per_pos"]) > 1:
-                            drop = (spec["per_pos"][0][1] or 0) - (spec["per_pos"][-1][1] or 0)
-                            dbody.append(p.paint("  the last position is %.0f points below the first - that gap is "
-                                                 "what a deeper draft has to earn back" % drop, p.grey))
+                            first_pct = spec["per_pos"][0][1]
+                            last_pct = spec["per_pos"][-1][1]
+                            if first_pct is not None and last_pct is not None:
+                                drop = first_pct - last_pct
+                                dbody.append(p.paint("  the last position is %.0f points below the first - that gap is "
+                                                     "what a deeper draft has to earn back" % drop, p.grey))
                     elif m.get("engine") == GUFO:
                         # Not an oversight and not a bug to "fix" by inventing numbers:
                         # gufo publishes draft totals and no per-position series, and this
@@ -1745,7 +1926,7 @@ class App:
                 out["rates"] = rates
                 out["spec"] = {m["id"]: self.spec_breakdown(m.get("scalars") or {}, m.get("series") or {}, m.get("spec_draft_n_max"))
                                for m in (snap.get("resident") or [])}
-                print(json.dumps(out, default=str, indent=2))
+                print(json.dumps(_json_safe(out), default=str, indent=2, allow_nan=False))
             else:
                 print(self.render(snap, rates))
             return 0 if not snap.get("error") else 1
@@ -1985,8 +2166,815 @@ def scroll_delta_mouse(kind):
 
 
 # --------------------------------------------------------------------------------------
+# optional web interface
+# --------------------------------------------------------------------------------------
+
+WEB_CSS = r"""
+:root {
+  color-scheme: light dark;
+  --bg: #f3f5f7;
+  --surface: #ffffff;
+  --surface-muted: #f8fafb;
+  --ink: #17212b;
+  --muted: #64748b;
+  --line: #dce3e9;
+  --accent: #087f8c;
+  --accent-soft: #e5f4f5;
+  --good: #147d64;
+  --warn: #9a5b08;
+  --bad: #b42318;
+  --shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 8px 24px rgba(15, 23, 42, .04);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10151b;
+    --surface: #18212a;
+    --surface-muted: #1d2832;
+    --ink: #e7edf2;
+    --muted: #9aa9b8;
+    --line: #2d3a46;
+    --accent: #55c7d0;
+    --accent-soft: #203b42;
+    --good: #69d3ae;
+    --warn: #f2bd67;
+    --bad: #f28b82;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .18), 0 10px 28px rgba(0, 0, 0, .12);
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: "Avenir Next", "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+button, input { font: inherit; }
+a { color: var(--accent); }
+.topbar {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 30px 32px 22px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+}
+.eyebrow {
+  margin: 0 0 5px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .13em;
+  text-transform: uppercase;
+}
+h1, h2, h3, h4, p { margin-top: 0; }
+h1 { margin-bottom: 5px; font-size: 28px; letter-spacing: -.025em; }
+h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.01em; }
+h3 { margin-bottom: 0; font-size: 15px; }
+h4 { margin-bottom: 0; font-size: 14px; }
+.subtitle { margin: 0; color: var(--muted); }
+.header-actions { display: flex; align-items: center; gap: 14px; padding-top: 8px; }
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
+.status.attention::before { background: var(--bad); }
+.refresh-form { margin: 0; }
+.refresh-button {
+  min-height: 42px;
+  padding: 9px 17px;
+  border: 1px solid var(--accent);
+  border-radius: 9px;
+  background: var(--accent);
+  color: var(--surface);
+  cursor: pointer;
+  font-weight: 700;
+}
+.refresh-button:hover { filter: brightness(1.06); }
+.refresh-button:focus-visible, summary:focus-visible, button:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+.dashboard { max-width: 1440px; margin: 0 auto; padding: 0 32px 36px; }
+.summary-grid, .metric-grid, .model-panels, .gpu-grid, .activity-grid {
+  display: grid;
+  gap: 14px;
+}
+.metric-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.summary-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); margin-bottom: 24px; }
+.metric {
+  min-width: 0;
+  padding: 16px 17px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.metric-label { display: block; margin-bottom: 7px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.metric-value { display: block; overflow-wrap: anywhere; font-size: 23px; line-height: 1.15; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.metric-detail { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; }
+.section-heading, .panel-heading, .model-header, .gpu-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.section-heading { margin: 25px 0 12px; }
+.section-heading .count, .panel-heading .count { color: var(--muted); font-size: 12px; }
+.panel {
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.panel-heading { margin-bottom: 15px; }
+.panel-heading .count { font-weight: 400; }
+.model-card {
+  margin-bottom: 16px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.model-header { align-items: flex-start; margin-bottom: 17px; }
+.model-identity { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; min-width: 0; }
+.model-identity h3 { overflow-wrap: anywhere; }
+.status-dot { width: 9px; height: 9px; flex: 0 0 auto; border-radius: 50%; background: var(--good); }
+.badge, .tag {
+  display: inline-flex;
+  align-items: center;
+  min-height: 23px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--surface-muted);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.badge.loaded { background: var(--accent-soft); color: var(--accent); }
+.badge.busy { background: var(--accent-soft); color: var(--accent); }
+.badge.warn { background: #fff2d9; color: var(--warn); }
+.model-panels { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; }
+.model-panels .panel:last-child { grid-column: 1 / -1; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; text-align: left; }
+th { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+th, td { padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+th:first-child, td:first-child { padding-left: 0; }
+th:last-child, td:last-child { padding-right: 0; }
+td { font-variant-numeric: tabular-nums; }
+tr:last-child td { border-bottom: 0; }
+.meter { min-width: 110px; }
+.meter-label { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+.meter-label strong { color: var(--ink); font-weight: 600; white-space: nowrap; }
+.progress { height: 7px; overflow: hidden; border-radius: 999px; background: var(--line); }
+.progress > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.sampling-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 13px;
+  border-top: 1px solid var(--line);
+}
+.sampling-item { padding: 8px 10px; border-radius: 8px; background: var(--surface-muted); }
+.sampling-item small { display: block; color: var(--muted); font-size: 10px; }
+.sampling-item strong { display: block; margin-top: 2px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.empty { margin: 0; padding: 18px 0; color: var(--muted); }
+.unloaded { margin-top: 14px; padding: 14px 16px; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); }
+.unloaded strong { color: var(--ink); font-weight: 600; }
+.unloaded small { display: block; margin-top: 4px; }
+.sparkline { display: block; width: 100%; height: 42px; margin-top: 14px; overflow: visible; }
+.sparkline polyline { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.position-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-top: 14px; }
+.position { padding: 10px 12px; border-radius: 8px; background: var(--surface-muted); }
+.position span { display: block; color: var(--muted); font-size: 12px; }
+.position strong { display: block; margin-top: 3px; font-size: 17px; font-variant-numeric: tabular-nums; }
+.gpu-grid { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-bottom: 16px; }
+.gpu-card { padding: 15px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-muted); }
+.gpu-title { align-items: baseline; margin-bottom: 13px; }
+.gpu-title span { color: var(--muted); font-size: 12px; text-align: right; }
+.gpu-card .meter + .meter { margin-top: 13px; }
+.gpu-facts { display: flex; flex-wrap: wrap; gap: 7px 14px; margin-top: 14px; color: var(--muted); font-size: 12px; }
+.system-strip { padding-top: 4px; }
+.system-strip .metric-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.system-strip .meter { margin-top: 15px; }
+.activity-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
+.notice-list, .event-list, .log-list { margin: 0; padding: 0; list-style: none; }
+.notice-list li, .event-list li { padding: 9px 0; border-bottom: 1px solid var(--line); }
+.notice-list li:last-child, .event-list li:last-child { border-bottom: 0; }
+.notice.warn { color: var(--warn); }
+.notice.ok { color: var(--good); }
+.event-list time, .log-list time { display: inline-block; min-width: 58px; margin-right: 8px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.log-list li { display: flex; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.log-list li:last-child { border-bottom: 0; }
+.log-list .log-age { flex: 0 0 42px; color: var(--muted); font-size: 12px; }
+.log-list .error { color: var(--bad); }
+.log-list .warning { color: var(--warn); }
+.log-list .success { color: var(--good); }
+.alert { padding: 13px 15px; border-radius: 9px; background: var(--surface-muted); }
+.alert.error { border: 1px solid var(--bad); color: var(--bad); }
+.alert strong { display: block; margin-bottom: 3px; }
+.alert span { font-size: 12px; }
+.footer { max-width: 1440px; margin: 0 auto; padding: 0 32px 28px; color: var(--muted); font-size: 12px; }
+.footer span { margin-right: 14px; }
+@media (max-width: 1100px) {
+  .summary-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .activity-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 900px) {
+  .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .topbar { padding: 22px 18px 18px; flex-direction: column; gap: 16px; }
+  .dashboard { padding: 0 18px 28px; }
+  .header-actions { width: 100%; justify-content: space-between; padding-top: 0; }
+  .summary-grid, .metric-grid, .model-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .model-panels .panel:last-child { grid-column: auto; }
+  .footer { padding: 0 18px 24px; }
+}
+@media (max-width: 480px) {
+  h1 { font-size: 24px; }
+  .summary-grid, .metric-grid, .model-panels { grid-template-columns: 1fr; }
+  .model-card, .panel { padding: 15px; }
+  .metric-value { font-size: 21px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .refresh-button { transition: filter .15s ease; }
+}
+"""
+
+WEB_SCRIPT = r"""
+(function () {
+  const pollMs = __POLL_MS__;
+  const regionIds = [
+    "dashboard-header-details",
+    "connection-status",
+    "dashboard-main",
+    "dashboard-footer"
+  ];
+  let inFlight = false;
+  let timer = null;
+
+  function replaceRegions(doc) {
+    regionIds.forEach(function (id) {
+      const next = doc.getElementById(id);
+      const current = document.getElementById(id);
+      if (next && current) {
+        current.replaceWith(next);
+      }
+    });
+  }
+
+  function cancelScheduled() {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function schedule() {
+    cancelScheduled();
+    timer = window.setTimeout(function () {
+      timer = null;
+      refresh();
+    }, pollMs);
+  }
+
+  async function refresh() {
+    cancelScheduled();
+    if (inFlight) {
+      return;
+    }
+    inFlight = true;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const abortTimer = controller ? window.setTimeout(function () {
+      controller.abort();
+    }, Math.max(10000, pollMs * 2)) : null;
+    try {
+      const response = await fetch("/dashboard/fragment", {
+        cache: "no-store",
+        headers: {"X-Requested-With": "XMLHttpRequest"},
+        signal: controller ? controller.signal : undefined
+      });
+      if (!response.ok) {
+        throw new Error("dashboard request failed: " + response.status);
+      }
+      const html = await response.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      replaceRegions(doc);
+    } catch (error) {
+      // Keep the last good snapshot visible and let the next poll retry.
+      const status = document.getElementById("connection-status");
+      if (status) {
+        status.classList.add("attention");
+        status.textContent = "Refresh failed";
+      }
+    } finally {
+      if (abortTimer !== null) {
+        window.clearTimeout(abortTimer);
+      }
+      inFlight = false;
+      schedule();
+    }
+  }
+
+  const form = document.querySelector(".refresh-form");
+  if (form && window.fetch && window.DOMParser) {
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      refresh();
+    });
+  }
+  schedule();
+})();
+"""
+
+
+def _web_escape(value):
+    return html.escape(str(value), quote=True)
+
+
+def _web_text(value, fallback="—"):
+    if value is None or value == "":
+        return _web_escape(fallback)
+    if (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and _web_finite_float(value) is None):
+        return _web_escape(fallback)
+    return _web_escape(value)
+
+
+def _web_finite_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _web_percent(value):
+    number = _web_finite_float(value)
+    return "—" if number is None else "%d%%" % round(number)
+
+
+def _web_integer(value):
+    number = _web_finite_float(value)
+    return "—" if number is None else str(int(number))
+
+
+def _web_number(value, digits=1, suffix=""):
+    number = _web_finite_float(value)
+    if number is None:
+        return "—"
+    return "%.*f%s" % (digits, number, suffix)
+
+
+def _web_gib_pair(used, total):
+    used_number = _web_finite_float(used)
+    total_number = _web_finite_float(total)
+    if used_number is None or total_number is None:
+        return "—"
+    return "%.1f / %.1f GiB" % (
+        used_number / 1073741824, total_number / 1073741824)
+
+
+def _web_metric(label, value, detail=""):
+    if value is None or value == "":
+        value = "—"
+    detail_html = ('<span class="metric-detail">%s</span>' % _web_escape(detail)) if detail else ""
+    return ('<div class="metric"><span class="metric-label">%s</span>'
+            '<strong class="metric-value">%s</strong>%s</div>'
+            % (_web_escape(label), _web_escape(value), detail_html))
+
+
+def _web_metrics(items, class_name="metric-grid"):
+    return '<div class="%s">%s</div>' % (
+        _web_escape(class_name), "".join(_web_metric(*item) for item in items))
+
+
+def _web_meter(label, fraction, value):
+    number = _web_finite_float(fraction)
+    if number is None:
+        pct = 0
+    else:
+        number = max(0.0, min(1.0, number))
+        pct = int(round(number * 100))
+    return ('<div class="meter"><div class="meter-label"><span>%s</span>'
+            '<strong>%s</strong></div><div class="progress" role="progressbar" '
+            'aria-label="%s" aria-valuemin="0" aria-valuemax="100" aria-valuenow="%d">'
+            '<span style="width: %d%%"></span></div></div>'
+            % (_web_escape(label), _web_escape(value), _web_escape(label), pct, pct))
+
+
+def _web_sparkline(values, label):
+    vals = []
+    for value in values or []:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            number = _web_finite_float(value)
+            if number is not None:
+                vals.append(number)
+    if len(vals) < 2:
+        return ""
+    vals, lo, span = _spark_range(vals)
+    points = " ".join(
+        "%g,%g" % (i * 100.0 / (len(vals) - 1), 38.0 - (v - lo) / span * 34.0)
+        for i, v in enumerate(vals))
+    return ('<svg class="sparkline" viewBox="0 0 100 40" preserveAspectRatio="none" '
+            'role="img" aria-label="%s"><polyline points="%s" /></svg>'
+            % (_web_escape(label), points))
+
+
+def _web_panel(title, body, subtitle=""):
+    subtitle_html = ('<span class="count">%s</span>' % _web_escape(subtitle)) if subtitle else ""
+    return ('<section class="panel"><div class="panel-heading"><h3>%s</h3>%s</div>%s</section>'
+            % (_web_escape(title), subtitle_html, body))
+
+
+def _web_empty(message):
+    return '<p class="empty">%s</p>' % _web_escape(message)
+
+
+def _web_model_card(dashboard, model, rates):
+    mid = model.get("id") or "unknown"
+    scalars = model.get("scalars") or {}
+    queued = _web_integer(scalars.get("requests_deferred", 0) or 0)
+    slots = model.get("slots") or []
+    pm = (rates.get("per_model") or {}).get(mid) or {}
+    spec = App.spec_breakdown(scalars, model.get("series") or {}, model.get("spec_draft_n_max"))
+    busy = sum(1 for slot in slots if isinstance(slot, dict) and slot.get("is_processing"))
+    prompt = scalars.get("prompt_tokens_total", 0) or 0
+    cached = scalars.get("prompt_tokens_cached_total", 0) or 0
+    prompt_finite = _web_finite_float(scalars.get("prompt_tokens_total"))
+    cached_finite = _web_finite_float(scalars.get("prompt_tokens_cached_total"))
+    cache_hit = None
+    if prompt_finite is not None and cached_finite is not None:
+        cache_denominator = _finite_float(prompt_finite + cached_finite)
+        if cache_denominator:
+            cache_hit = _finite_float(100.0 * cached_finite / cache_denominator)
+    spec_pct = spec.get("overall_pct")
+    spec_type = model.get("spec_type")
+    spec_name = str(spec_type).replace("draft-", "") if spec_type is not None else "not reported"
+    badges = ['<span class="badge loaded">loaded</span>']
+    if model.get("vision"):
+        badges.append('<span class="badge">vision</span>')
+    header = ('<div class="model-header"><div class="model-identity">'
+              '<span class="status-dot"></span><h3>%s</h3>%s</div>'
+              '<span class="tag">%s</span></div>'
+              % (_web_escape(mid), "".join(badges), _web_escape(spec_name)))
+    metrics = _web_metrics([
+        ("Live rate", _web_number(pm.get("live_tps"), 1, " tok/s"), "from slot decode counters"),
+        ("Slots", "%d / %d busy" % (busy, len(slots)), "%s queued" % queued),
+        ("Draft acceptance", _web_number(spec_pct, 1, "%"), spec_name),
+        ("Cache hit", _web_number(cache_hit, 1, "%"), "%s cached tokens" % human(cached)),
+    ])
+
+    slot_rows = []
+    sampling = ""
+    for slot in slots:
+        if not isinstance(slot, dict):
+            continue
+        used = slot_context_used(slot)
+        context = slot.get("n_ctx") or 1
+        fraction = used / context if context else 0
+        processing = bool(slot.get("is_processing"))
+        phase = slot_phase(slot) if processing else "idle"
+        state_class = "busy" if processing else ""
+        state = phase if processing else "idle"
+        slot_rows.append(
+            '<tr><td><strong>%s</strong></td><td><span class="badge %s">%s</span></td>'
+            '<td>%s</td><td>%s</td></tr>'
+            % (_web_escape(slot.get("id")), state_class, _web_escape(state),
+               _web_escape("%s / %s tokens" % (human(used), human(context))),
+               _web_meter("Context fill", fraction, _web_percent(fraction * 100))))
+        if processing and not sampling and isinstance(slot.get("params"), dict):
+            params = slot["params"]
+            sampling_items = []
+            for label, key in (("Temperature", "temperature"), ("Top P", "top_p"),
+                               ("Top K", "top_k"), ("Min P", "min_p"),
+                               ("Repeat penalty", "repeat_penalty"), ("Max tokens", "max_tokens")):
+                sampling_items.append(
+                    '<span class="sampling-item"><small>%s</small><strong>%s</strong></span>'
+                    % (_web_escape(label), _web_text(params.get(key))))
+            sampling_items.append(
+                '<span class="sampling-item"><small>Speculation</small><strong>%s</strong></span>'
+                % ("on" if slot.get("speculative") else "off"))
+            sampling = '<div class="sampling-grid">%s</div>' % "".join(sampling_items)
+    if slot_rows:
+        slots_body = ('<div class="table-wrap"><table><thead><tr><th>Slot</th><th>State</th>'
+                      '<th>Context</th><th>Fill</th></tr></thead><tbody>%s</tbody></table></div>'
+                      % "".join(slot_rows))
+        if sampling:
+            slots_body += sampling
+    else:
+        slots_body = _web_empty("No /slots data reported")
+
+    if model.get("metrics_error"):
+        throughput_body = '<div class="alert error"><strong>Metrics unavailable</strong><span>%s</span></div>' % _web_escape(model["metrics_error"])
+    elif scalars:
+        prompt_seconds = scalars.get("prompt_seconds_total") or 0
+        predicted_seconds = scalars.get("tokens_predicted_seconds_total") or 0
+        generated = scalars.get("tokens_predicted_total", 0) or 0
+        prompt_avg = prompt / prompt_seconds if prompt_seconds else None
+        generated_avg = generated / predicted_seconds if predicted_seconds else None
+        history = (getattr(dashboard, "hist_pm", {}) or {}).get(mid, [])
+        throughput_body = _web_metrics([
+            ("Prompt average", _web_number(prompt_avg, 1, " tok/s"), "%s tokens" % human(prompt)),
+            ("Generated average", _web_number(generated_avg, 1, " tok/s"), "%s tokens" % human(generated)),
+            ("Longest sequence", human(scalars.get("n_tokens_max", 0)), "tokens"),
+            ("Last interval rate", _web_number(pm.get("gen_tps"), 1, " tok/s"), "completion counters"),
+        ]) + _web_sparkline(history, "%s throughput history" % mid)
+    else:
+        throughput_body = _web_empty("No metrics reported")
+
+    if spec.get("draft"):
+        accepted = spec.get("accepted")
+        draft = spec.get("draft")
+        steps = spec.get("steps")
+        accepted_text = human(accepted) if accepted is not None else "—"
+        steps_text = human(steps) if steps is not None else "—"
+        per_position = "".join(
+            '<div class="position"><span>Position %s</span><strong>%s</strong></div>'
+            % (_web_escape(position), _web_number(pct, 1, "%"))
+            for position, pct in spec.get("per_pos") or [])
+        if per_position:
+            per_position = '<div class="position-grid">%s</div>' % per_position
+        else:
+            per_position = '<p class="empty">Draft-position acceptance is not published by this engine</p>'
+        cache_type = "Not published"
+        if model.get("cache_k") is not None or model.get("cache_v") is not None:
+            cache_type = "K %s / V %s" % (model.get("cache_k") or "?", model.get("cache_v") or "?")
+        spec_body = _web_metrics([
+            ("Accepted", "%s / %s" % (accepted_text, human(draft)), "draft tokens"),
+            ("Draft rounds", steps_text, "accepted tokens per round: %s" % _web_number(
+                accepted / steps if accepted is not None and steps else None, 2)),
+            ("Draft depth", spec.get("draft_depth"), "maximum yield: %s" % (spec.get("ceiling") if spec.get("ceiling") is not None else "—")),
+            ("KV cache", cache_type, "as reported by the engine"),
+        ]) + per_position
+    elif spec_type == "none":
+        spec_body = _web_empty("No speculation active on this model")
+    else:
+        spec_body = _web_empty("Draft settings are not reported by this engine")
+
+    panels = (
+        _web_panel("Slots", slots_body, "%d busy · %s queued" % (busy, queued))
+        + _web_panel("Throughput", throughput_body, "live and cumulative")
+        + _web_panel("Speculative decoding", spec_body, spec_name))
+    return ('<article class="model-card">%s%s<div class="model-panels">%s</div></article>'
+            % (header, metrics, panels))
+
+
+def _web_hardware(snap):
+    hw = snap.get("hw") or {}
+    gpus = hw.get("gpus") or []
+    if not gpus and hw.get("gpu_name"):
+        gpus = [hw]
+    gpu_cards = []
+    for index, gpu in enumerate(gpus):
+        if not isinstance(gpu, dict):
+            continue
+        meters = []
+        if gpu.get("busy") is not None:
+            meters.append(_web_meter("GPU load", (gpu.get("busy") or 0) / 100.0,
+                                     _web_percent(gpu["busy"])))
+        if gpu.get("mem_used") is not None and gpu.get("mem_total"):
+            meters.append(_web_meter("Memory", gpu["mem_used"] / gpu["mem_total"],
+                                     _web_gib_pair(gpu["mem_used"], gpu["mem_total"])))
+        facts = []
+        if gpu.get("power") is not None:
+            facts.append(_web_number(gpu["power"], 1, " W"))
+        if gpu.get("temp") is not None:
+            facts.append(_web_number(gpu["temp"], 0, "°C"))
+        if gpu.get("sclk"):
+            facts.append("%s MHz" % human(gpu["sclk"]))
+        gpu_cards.append(
+            '<article class="gpu-card"><div class="gpu-title"><h4>GPU %d</h4><span>%s</span></div>'
+            '%s<div class="gpu-facts">%s</div></article>'
+            % (index, _web_escape(gpu.get("name") or "name not reported"), "".join(meters),
+               " · ".join(_web_escape(fact) for fact in facts) or "—"))
+    system_metrics = []
+    if hw.get("cpu_temp") is not None:
+        system_metrics.append(("CPU temperature", _web_number(hw["cpu_temp"], 0, "°C"), ""))
+    if hw.get("load") is not None:
+        system_metrics.append(("Load average", _web_number(hw["load"], 2), "1 minute"))
+    if snap.get("weights_bytes"):
+        system_metrics.append(("Model weights", gib(snap["weights_bytes"]).strip(), "on disk"))
+    system_body = ""
+    if system_metrics:
+        system_body += _web_metrics(system_metrics, "metric-grid")
+    if hw.get("ram_used") is not None and hw.get("ram_total"):
+        system_body += _web_meter("System RAM", hw["ram_used"] / hw["ram_total"],
+                                  _web_gib_pair(hw["ram_used"], hw["ram_total"]))
+    if not gpu_cards and not system_body:
+        body = _web_empty("No hardware telemetry found")
+    else:
+        body = ""
+        if gpu_cards:
+            body += '<div class="gpu-grid">%s</div>' % "".join(gpu_cards)
+        if system_body:
+            body += '<div class="system-strip">%s</div>' % system_body
+    return _web_panel("Hardware", body, "%d GPU(s)" % len(gpu_cards))
+
+
+def _web_activity(dashboard, snap, rates):
+    sections = []
+    hints_func = getattr(dashboard, "hints", None)
+    hints = hints_func(snap, rates) if callable(hints_func) else []
+    if hints:
+        items = "".join('<li class="notice %s">%s</li>'
+                        % (_web_escape(kind), _web_escape(message)) for kind, message in hints)
+        sections.append(_web_panel("Hints", '<ul class="notice-list">%s</ul>' % items))
+    events = list(getattr(dashboard, "events", []) or [])[:5]
+    if events:
+        items = "".join('<li><time>%s</time><span class="badge">%s</span> %s</li>'
+                        % (_web_escape(timestamp), _web_escape(kind), _web_escape(mid))
+                        for timestamp, kind, mid in events)
+        sections.append(_web_panel("Events", '<ul class="event-list">%s</ul>' % items))
+    lines = snap.get("log") or []
+    if lines:
+        svc_start = getattr(dashboard, "svc_start", None)
+        up = (time.monotonic() - svc_start) if svc_start else (snap.get("uptime") or 0)
+        items = []
+        for line in lines:
+            text = str(line)
+            age = log_age(text, up)
+            age_text = fmt_age(age) if age is not None else "—"
+            if re.search(r"(^|\s)E\s|error|Error|failed|FAIL|out of memory", text):
+                cls = "error"
+            elif re.search(r"(^|\s)W\s|warn|Warn", text):
+                cls = "warning"
+            elif re.search(r"listening|ready|loaded|starting", text, re.I):
+                cls = "success"
+            else:
+                cls = ""
+            items.append('<li><span class="log-age">%s</span><span class="%s">%s</span></li>'
+                         % (_web_escape(age_text), cls, _web_escape(text)))
+        unit = getattr(getattr(dashboard, "args", None), "unit", "server")
+        sections.append(_web_panel("Server log", '<ol class="log-list">%s</ol>' % "".join(items), unit))
+    if not sections:
+        return ""
+    return '<section class="activity-grid">%s</section>' % "".join(sections)
+
+
+def render_web_dashboard(dashboard, snap, rates, partial=False):
+    """Render a structured HTML view, or just the regions a browser can replace."""
+    original = snap or {}
+    error = original.get("error")
+    last_good = getattr(dashboard, "last_good", None)
+    stale = bool(error and last_good)
+    snap = last_good if stale else original
+    rates = rates or {}
+    residents = snap.get("resident") or []
+    hw = snap.get("hw") or {}
+    models = snap.get("models") or []
+    loaded = snap.get("loaded") or [m.get("model") or {} for m in residents]
+    loaded_ids = {m.get("id") for m in loaded}
+    unloaded = [m for m in models if m.get("id") not in loaded_ids]
+    total_slots = sum(len(m.get("slots") or []) for m in residents)
+    active_slots = sum(1 for m in residents for s in (m.get("slots") or [])
+                       if isinstance(s, dict) and s.get("is_processing"))
+    gpus = hw.get("gpus") or []
+    gpu = gpus[0] if gpus and isinstance(gpus[0], dict) else hw
+    gpu_memory = None
+    if gpu.get("mem_used") is not None and gpu.get("mem_total"):
+        gpu_memory = _web_gib_pair(gpu["mem_used"], gpu["mem_total"])
+    summary = _web_metrics([
+        ("Resident models", len(residents), "%d unloaded model%s" % (len(unloaded), "" if len(unloaded) == 1 else "s")),
+        ("Active slots", active_slots, "%d total slot%s" % (total_slots, "" if total_slots == 1 else "s")),
+        ("Live throughput", _web_number(rates.get("live_tps"), 1, " tok/s"), "sum of resident models"),
+        ("GPU memory", gpu_memory, gpu.get("mem_label") or "VRAM"),
+        ("System RAM", (_web_gib_pair(hw["ram_used"], hw["ram_total"])
+                        if hw.get("ram_used") is not None and hw.get("ram_total") else None), "system memory"),
+    ], "metric-grid summary-grid")
+
+    if residents:
+        model_content = "".join(_web_model_card(dashboard, model, rates) for model in residents)
+    else:
+        model_content = _web_empty("No resident models reported")
+    if unloaded:
+        names = ", ".join(str(m.get("id")) for m in unloaded)
+        model_content += ('<div class="unloaded"><strong>Unloaded:</strong> %s'
+                          '<small>Naming one would load it; this monitor never does that implicitly.</small></div>'
+                          % _web_escape(names))
+    models_section = ('<section class="models-section"><div class="section-heading">'
+                      '<h2>Models</h2><span class="count">%d resident</span></div>%s</section>'
+                      % (len(residents), model_content))
+
+    engine = "Gufo" if snap.get("engine") == GUFO else "llama.cpp"
+    build = snap.get("build") or "Build not reported"
+    updated = time.strftime("%H:%M:%S", time.localtime(snap.get("ts") or time.time()))
+    status_class = "status attention" if error else "status"
+    status_text = "Attention" if error else "Connected"
+    header_details = ('<div id="dashboard-header-details"><p class="eyebrow">%s</p>'
+                      '<h1>Runtime overview</h1><p class="subtitle">%s · %s · uptime %s · updated %s</p></div>'
+                      % (_web_escape(engine.upper()), _web_escape(build), _web_escape(engine),
+                         _web_escape(dur(snap.get("uptime", 0))), _web_escape(updated)))
+    status = '<span id="connection-status" class="%s">%s</span>' % (status_class, status_text)
+    header = ('<header class="topbar">%s<div class="header-actions">%s'
+              '<form class="refresh-form" method="get" action="/">'
+              '<button class="refresh-button" type="submit">Refresh</button></form></div></header>'
+              % (header_details, status))
+    alert = ""
+    if error:
+        hint = original.get("hint") or snap.get("hint") or ""
+        alert = ('<div class="alert error" role="alert"><strong>%s</strong><span>%s%s</span></div>'
+                 % (_web_escape(error), _web_escape(hint),
+                    " · Showing last good snapshot" if stale else ""))
+    main = ('<main id="dashboard-main" class="dashboard">' + alert + summary + models_section
+            + _web_hardware(snap) + _web_activity(dashboard, snap, rates) + '</main>')
+    footer = ('<footer id="dashboard-footer" class="footer"><span>Background refresh · no full-page reload</span>'
+              '<span>llamacpp-top %s</span><span>%s</span></footer>'
+              % (_web_escape(__version__), _web_escape(updated)))
+    if partial:
+        return header_details + status + main + footer
+    try:
+        poll_ms = max(100, int(float(getattr(dashboard.args, "interval", 2)) * 1000))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        poll_ms = 2000
+    script = WEB_SCRIPT.replace("__POLL_MS__", str(poll_ms))
+    content = header + main
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            '<title>Runtime overview · llamacpp-top</title><style>%s</style></head>'
+            '<body>%s%s<script>%s</script></body></html>'
+            % (WEB_CSS, content, footer, script))
+
+
+def create_web_app(dashboard):
+    """Build a Flask application around the existing dashboard snapshot.
+
+    Full-page and fragment requests share the same locked collection path. Flask
+    remains a lazy import for terminal and one-shot use.
+    """
+    from flask import Flask
+
+    web = Flask(__name__)
+    dashboard_lock = threading.Lock()
+
+    def render_snapshot(partial=False):
+        # App owns mutable polling history, so serialize the complete critical section.
+        with dashboard_lock:
+            snap = dashboard.poll()
+            rates = dashboard.rates(snap)
+            dashboard.push_history(snap, rates)
+            return render_web_dashboard(dashboard, snap, rates, partial=partial)
+
+    @web.route("/")
+    def index():
+        # no-store also makes the manual form refresh deterministic.
+        return render_snapshot(), 200, {"Cache-Control": "no-store"}
+
+    @web.route("/dashboard/fragment")
+    def dashboard_fragment():
+        return render_snapshot(partial=True), 200, {"Cache-Control": "no-store"}
+
+    return web
+
+
+def serve_web(dashboard, host, port):
+    """Run the dashboard through Waitress, not Python's development HTTP server."""
+    port = _validate_port(port, "serve port")
+    try:
+        from waitress import serve
+        web = create_web_app(dashboard)
+    except ImportError as e:
+        raise ServerError(
+            "web mode requires Flask and Waitress; install llamacpp-top[serve]") from e
+
+    print("Serving llamacpp-top on http://%s:%d (Ctrl+C to stop)" % (host, port),
+          file=sys.stderr)
+    try:
+        serve(web, host=host, port=port)
+    except KeyboardInterrupt:
+        pass
+    except OSError as e:
+        raise ServerError("cannot listen on %s:%d: %s" % (host, port, e)) from e
+    except (TypeError, ValueError) as e:
+        raise ServerError("cannot listen on %s:%d: %s" % (host, port, e)) from e
+    return 0
+
+
+# --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
+
+class _PortAction(argparse.Action):
+    """Remember whether --port was explicitly supplied, including --port=NNN."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.port_explicit = True
+
 
 def build_parser():
     p = argparse.ArgumentParser(
@@ -1995,8 +2983,11 @@ def build_parser():
                     "and for the Gufo engine.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
-  llamacpp-top                              live dashboard on 127.0.0.1:8080
+  llamacpp-top                              live dashboard (API 127.0.0.1:8080)
   llamacpp-top --host 10.0.0.5 -i 1         another host, 1 s refresh
+  llamacpp-top --host https://gufo.example --serve
+                                            web dashboard for a remote Gufo URL
+  llamacpp-top --serve --serve-port 9090    web dashboard on localhost:9090
   llamacpp-top --once --json                machine-readable snapshot
   llamacpp-top --raw                        raw Prometheus metrics
 
@@ -2012,10 +3003,20 @@ notes:
   * GPU power is read from the driver's averaged sensor, which lags ~10-30 s after a
     load stops; a one-shot reading taken immediately after work will read high.
 """)
+    p.set_defaults(port_explicit="LLAMACPP_TOP_PORT" in os.environ)
     p.add_argument("--host", default=os.environ.get("LLAMACPP_TOP_HOST", "127.0.0.1"),
-                   help="server host (default 127.0.0.1)")
-    p.add_argument("--port", type=int, default=int(os.environ.get("LLAMACPP_TOP_PORT", "8080")),
-                   help="server port (default 8080)")
+                   help="API server host or http(s) URL (default 127.0.0.1)")
+    p.add_argument("--port", action=_PortAction, type=int,
+                   default=os.environ.get("LLAMACPP_TOP_PORT", "8080"),
+                   help="API server port (default 8080; explicit with a URL host fills "
+                        "a missing URL port)")
+    p.add_argument("--serve", action="store_true",
+                   help="serve the dashboard over HTTP instead of using the terminal")
+    p.add_argument("--serve-host", default=os.environ.get("LLAMACPP_TOP_SERVE_HOST", "127.0.0.1"),
+                   help="web interface bind address (default 127.0.0.1)")
+    p.add_argument("--serve-port", type=int,
+                   default=os.environ.get("LLAMACPP_TOP_SERVE_PORT", "8081"),
+                   help="web interface port (default 8081)")
     p.add_argument("--key", default=os.environ.get("LLAMACPP_TOP_KEY"),
                    help="API key (default: none; env LLAMACPP_TOP_KEY)")
     p.add_argument("--key-file", default=os.environ.get("LLAMACPP_TOP_KEY_FILE"),
@@ -2051,11 +3052,16 @@ notes:
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.serve and (args.once or args.raw or args.json or args.frames != 0):
+        parser.error("--serve cannot be combined with --once, --raw, --json, or nonzero --frames")
     if args.color is None:
         args.color = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
-    app = App(args)
     try:
+        app = App(args)
+        if args.serve:
+            return serve_web(app, args.serve_host, args.serve_port)
         return app.run()
     except ServerError as e:
         print("error: %s" % e, file=sys.stderr)

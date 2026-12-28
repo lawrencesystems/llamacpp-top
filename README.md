@@ -1,9 +1,9 @@
 # llamacpp-top
 
 A `top`-style terminal dashboard for **llama.cpp** servers — single-model and
-**router mode** — and for **[Gufo](https://gufo.blog/)** on the same API. One file,
-standard library only, **no web server and no extra port**: it reads the server's own
-HTTP API plus the host's `sysfs`/`hwmon` and draws in your terminal.
+**router mode** — and for **[Gufo](https://gufo.blog/)** on the same API. Terminal use
+is standard library only; `--serve` optionally provides the same dashboard in a browser
+through Flask and Waitress.
 
 [![ci](https://github.com/lawrencesystems/llamacpp-top/actions/workflows/ci.yml/badge.svg)](https://github.com/lawrencesystems/llamacpp-top/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -44,6 +44,8 @@ HTTP API plus the host's `sysfs`/`hwmon` and draws in your terminal.
   frame never leaves you stranded. Scroll with `↑`/`↓`, the **mouse wheel**, `space`/`b`
   or `g`/`G`, and a `lines N-M of T` indicator shows where you are
 - **Scriptable** — `--once`, `--json`, `--raw`, `--frames`
+- **Optional web dashboard** — `--serve` renders the same live information in a browser,
+  using Flask + Waitress; it binds to `127.0.0.1:8081` by default
 
 ## Why another one
 
@@ -73,7 +75,7 @@ absent (non-AMD, no driver counters) it degrades rather than printing zeros.
 
 ## Requirements
 
-- **Python 3.8+** — no dependencies at all, nothing to build, no virtualenv
+- **Python 3.8+** — terminal use has no dependencies; web mode uses the optional `serve` extra
 - A `llama-server` started with **`--metrics`** (see [Troubleshooting](#troubleshooting)) —
   or a **[Gufo](https://gufo.blog/) server**, which always serves metrics
 - Linux or macOS for the hardware panels; the server panels work anywhere
@@ -101,6 +103,15 @@ git clone https://github.com/lawrencesystems/llamacpp-top.git
 sudo install -m 755 llamacpp-top/llamacpp_top.py /usr/local/bin/llamacpp-top
 ```
 
+For the optional web interface, install the `serve` extra from a checkout:
+
+```sh
+python -m pip install '.[serve]'
+```
+
+For a downloaded single-file script, install `Flask` and `waitress` instead. Terminal,
+`--once`, and `--raw` modes do not need either package.
+
 Then just run it — on a server with an API key in a conventional place, it finds the key
 by itself (no flag, and usually no `sudo`):
 
@@ -127,18 +138,25 @@ problem with the fix, not as an unreachable server.
 ## Usage
 
 ```
-llamacpp-top                              live dashboard on 127.0.0.1:8080
+llamacpp-top                              live dashboard (API 127.0.0.1:8080)
 llamacpp-top --host 10.0.0.5 -i 1         another host, 1 s refresh
 llamacpp-top --once                       one snapshot, for scripts or cron
 llamacpp-top --once --json                machine-readable snapshot
 llamacpp-top --raw                        raw Prometheus metrics, unparsed
 llamacpp-top --key-file /etc/llama/api-key
 llamacpp-top --port 8081 --unit gufo     a Gufo server, one model per process
+llamacpp-top --serve                     web dashboard on 127.0.0.1:8081
+llamacpp-top --serve --host https://gufo.tail5cbee6.ts.net
+                                         web dashboard for a remote Gufo URL
+llamacpp-top --serve --serve-host 0.0.0.0 --serve-port 9090
+                                         LAN listener on port 9090
 ```
 
 | flag | meaning |
 |---|---|
-| `--host`, `--port` | where the server is (env `LLAMACPP_TOP_HOST`, `LLAMACPP_TOP_PORT`) |
+| `--host`, `--port` | where the API server is (env `LLAMACPP_TOP_HOST`, `LLAMACPP_TOP_PORT`); `--host` also accepts an `http://` or `https://` URL. A URL without a port uses its scheme default unless `--port` or `LLAMACPP_TOP_PORT` is explicitly set; a port in the URL itself wins |
+| `--serve` | serve the dashboard in a browser instead of the terminal |
+| `--serve-host`, `--serve-port` | web listener address and port (defaults `127.0.0.1:8081`; env `LLAMACPP_TOP_SERVE_HOST`, `LLAMACPP_TOP_SERVE_PORT`) |
 | `--key`, `--key-file` | bearer token (env `LLAMACPP_TOP_KEY`, `LLAMACPP_TOP_KEY_FILE`) |
 | `--model` | watch one model id; it must already be resident, or on Gufo any of its served names (env `LLAMACPP_TOP_MODEL`) |
 | `--engine` | `auto` (default), `llamacpp` or `gufo`; detected from the server, so this only forces it (env `LLAMACPP_TOP_ENGINE`) |
@@ -153,6 +171,42 @@ llamacpp-top --port 8081 --unit gufo     a Gufo server, one model per process
 | `--no-log` | hide the log panel |
 | `--no-mouse` | disable mouse-wheel scrolling (keeps click-drag for text selection) |
 | `--no-color` | plain output (also honours `NO_COLOR`) |
+
+### Web dashboard
+
+`--serve` replaces the terminal loop with a read-only, responsive browser dashboard using
+Flask and Waitress, not Python's `http.server`; install the optional `serve` extra as
+described above. The interface is organized into model, slot, throughput, hardware, and
+activity cards rather than a terminal text frame.
+
+![Fictitious llamacpp-top web dashboard with demo models, metrics, hardware, and logs](docs/dashboard-web-example.png)
+
+*Dummy-data example (top of the page) — no live server or real hardware telemetry.*
+
+```sh
+llamacpp-top --serve
+# http://127.0.0.1:8081
+
+llamacpp-top --serve --host https://gufo.tail5cbee6.ts.net
+llamacpp-top --serve --serve-host 0.0.0.0 --serve-port 9090
+```
+
+The listener defaults to `127.0.0.1:8081`; use `--serve-host` and `--serve-port` to change
+the bind address or port. The API `--port` still defaults to `8080`, while the web listener
+uses `8081`, so a local llama-server already on `127.0.0.1:8080` and the browser dashboard
+can coexist without a port collision. The API and web listener are configured independently.
+The page fetches `/dashboard/fragment` every `--interval` seconds and replaces only the dashboard
+regions with `fetch()`; it does not reload the page. **Refresh** also updates in place when
+JavaScript is available, with the normal form as a no-JavaScript fallback. Failed polls keep
+the last good snapshot visible and retry. `--interval` controls both terminal/history refresh
+and browser polling. Terminal keyboard/mouse controls do not apply to the browser view. It
+intentionally has no login flow; keep the default localhost bind or expose it only on a
+trusted LAN. `--serve` cannot be combined with `--once`, `--raw`, `--json`, or a nonzero
+`--frames`; malformed API URLs and invalid API/listener ports produce clean command-line
+errors. Non-finite Prometheus samples and `/slots` JSON counters are treated as missing,
+including in terminal history rendering, rather than crashing a view.
+
+### Terminal controls
 
 While running: **`p`** pause/resume, **`r`** reset history, **`m`** focus the next resident
 model (when more than one is loaded), **`q`** quit (Ctrl+C also works). The **mouse wheel**
@@ -247,8 +301,11 @@ No server and no network needed — the pure helpers carry the logic that fails 
 when it is wrong:
 
 ```sh
-python -m unittest discover -s tests -v      # 150 tests
+python -m unittest discover -s tests -v      # 190 tests with the web extra
 ```
+
+The web tests use the optional `serve` dependencies and are skipped when they are not
+installed. CI installs that extra before running the suite.
 
 CI runs them on Linux (3.11, 3.13) and macOS (3.12) — and on **3.8**, the declared
 floor, inside the upstream container, because GitHub's hosted runners no longer carry
