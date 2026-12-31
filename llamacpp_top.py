@@ -725,6 +725,23 @@ class Hardware:
                     self.gpu_name = names[0]
             except Exception:
                 pass
+        # Intel (xe): find a DRM card bound to the xe kernel driver.
+        # Works on bare-metal and SR-IOV vGPUs (e.g., Proxmox VMs) where hwmon is absent.
+        for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+            drv = card + "/device/driver"
+            if os.path.islink(drv) and os.path.basename(os.readlink(drv)) == "xe":
+                self.vendor, self.card = "intel", card + "/device"
+                try:
+                    slot = os.path.basename(os.path.realpath(self.card))
+                    out = subprocess.run(
+                        ["lspci", "-mm", "-s", slot],
+                        capture_output=True, text=True, timeout=3
+                    ).stdout
+                    names = re.findall(r'"([^"]*)"', out)
+                    self.gpu_name = names[2] if len(names) > 2 else "Intel GPU (xe)"
+                except Exception:
+                    self.gpu_name = "Intel GPU (xe)"
+                return
 
     @staticmethod
     def _gpu_name():
@@ -813,6 +830,57 @@ class Hardware:
                              mem_label="VRAM", power=g0["power"], temp=g0["temp"], sclk=g0["sclk"])
             except Exception:
                 pass
+
+        elif self.vendor == "intel" and self.card:
+            # Read per-process DRM fdinfo VRAM/GTT usage for llama-server (requires read
+            # access to /proc/<pid>/fdinfo/*, e.g., same user or sudo on hardened systems).
+            # On SR-IOV VFs (such as Proxmox vGPUs), hwmon and engine-cycle counters are
+            # typically owned by the host PF, so only memory counters are reported here.
+            vram_used = 0
+            gtt_used = 0
+            seen_clients = set()
+            for fdinfo_path in glob.glob("/proc/[0-9]*/fdinfo/*"):
+                try:
+                    pid = fdinfo_path.split("/")[2]
+                    with open(f"/proc/{pid}/comm", "r") as cf:
+                        if "llama-server" not in cf.read():
+                            continue
+                    with open(fdinfo_path, "r") as f:
+                        data = f.read()
+                    if "drm-driver:\txe" not in data:
+                        continue
+                    m_cid = re.search(r"^drm-client-id:\s*(\d+)", data, re.M)
+                    cid = (pid, m_cid.group(1)) if m_cid else (pid, fdinfo_path)
+                    if cid in seen_clients:
+                        continue
+                    seen_clients.add(cid)
+                    m_vram = re.search(r"^drm-resident-vram0:\s*(\d+)\s*KiB", data, re.M)
+                    if m_vram:
+                        vram_used += int(m_vram.group(1)) * 1024
+                    m_gtt = re.search(r"^drm-resident-gtt:\s*(\d+)\s*KiB", data, re.M)
+                    if m_gtt:
+                        gtt_used += int(m_gtt.group(1)) * 1024
+                except Exception:
+                    continue
+            vram_total = None
+            try:
+                slot = os.path.basename(os.path.realpath(self.card))
+                sc_path = f"/sys/kernel/debug/dri/{slot}/tile0/gt0/vf/self_config"
+                with open(sc_path, "r") as f:
+                    m_tot = re.search(r"^LMEM size:\s*(\d+)", f.read(), re.M)
+                    if m_tot:
+                        vram_total = int(m_tot.group(1))
+            except Exception:
+                pass
+
+            if vram_used > 0 or gtt_used > 0:
+                d.update(
+                    mem_used=vram_used,
+                    mem_total=vram_total,
+                    mem_label="VRAM",
+                    vram_used=vram_used,
+                    vram_total=vram_total,
+                )
 
         if self.cpu_hwmon:
             d["cpu_temp"] = (_rd(self.cpu_hwmon + "/temp1_input") or 0) / 1000.0
@@ -1568,7 +1636,7 @@ class App:
             if hw.get("busy") is not None:
                 col = p.red if hw["busy"] > 85 else (p.yellow if hw["busy"] > 40 else p.green)
                 hbody.append("  load  %s %3d%%" % (bar(hw["busy"] / 100, 18, p, col), hw["busy"]))
-            if len(self.hist["mem"]) > 1 and hw.get("mem_used"):
+            if hw.get("mem_used") is not None and hw.get("mem_total"):
                 frac = hw["mem_used"] / hw["mem_total"]
                 col = p.red if frac > 0.9 else (p.yellow if frac > 0.7 else p.green)
                 hbody.append("  %-5s %s %s / %s" % (hw.get("mem_label") or "mem",
@@ -1578,8 +1646,19 @@ class App:
                     hbody.append(p.paint("  split %s weights  ·  %s KV + buffers  ·  %s free" % (
                         gib(wb).strip(), gib(max(0, hw["mem_used"] - wb)).strip(),
                         gib(max(0, hw["mem_total"] - hw["mem_used"])).strip()), p.grey))
-                hbody.append("  hist  %s %s" % (spark(list(self.hist["mem"]), width=18),
-                                               p.paint("memory trend", p.grey)))
+                if len(self.hist["mem"]) > 1:
+                    hbody.append("  hist  %s %s" % (spark(list(self.hist["mem"]), width=18),
+                                                   p.paint("memory trend", p.grey)))
+            elif hw.get("mem_used"):
+                hbody.append("  %-5s %s %s" % (hw.get("mem_label") or "mem",
+                            gib(hw["mem_used"]).strip(), p.paint("(total unknown)", p.grey)))
+                wb = snap.get("weights_bytes")
+                if wb:
+                    hbody.append(p.paint("  split %s weights  ·  %s KV + buffers" % (
+                        gib(wb).strip(), gib(max(0, hw["mem_used"] - wb)).strip()), p.grey))
+                if len(self.hist["mem"]) > 1:
+                    hbody.append("  hist  %s %s" % (spark(list(self.hist["mem"]), width=18),
+                                                   p.paint("memory trend", p.grey)))
             parts = []
             if hw.get("power") is not None:
                 parts.append(p.paint("%.1f W" % hw["power"], p.byellow))
@@ -1592,7 +1671,7 @@ class App:
             if parts:
                 hbody.append("  pwr   " + "  ·  ".join(parts))
         else:
-            hbody.append(p.paint("  no GPU telemetry found (AMD sysfs / nvidia-smi absent)", p.grey))
+            hbody.append(p.paint("  no GPU telemetry found (AMD sysfs / Intel xe fdinfo / nvidia-smi absent)", p.grey))
         if hw.get("cpu_temp") is not None:
             hbody.append("  CPU   %s%s" % (p.paint("%.0f°C" % hw["cpu_temp"],
                         p.red if hw["cpu_temp"] > 90 else p.green),
